@@ -1,0 +1,1208 @@
+\documentclass[10pt,a4paper]{article}
+
+% -----------------------------------------------------------------------------
+% SPARSER-style variable projection for SE(3) pose-graph optimization
+% Standalone technical report. Compile with: pdflatex (twice) or latexmk.
+% -----------------------------------------------------------------------------
+\usepackage[a4paper,margin=20mm,headheight=13pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts,mathtools,bm}
+\usepackage{booktabs,longtable,tabularx,array,multirow}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{listings}
+\usepackage{setspace}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!45!black,
+  citecolor=blue!45!black,
+  urlcolor=blue!55!black,
+  pdftitle={SPARSER-Style Variable Projection for SE(3) Pose-Graph Optimization},
+  pdfauthor={Prathmesh Atkale}
+}
+
+\setstretch{1.0}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2.5pt plus 0.5pt minus 0.5pt}
+\setlist{nosep,leftmargin=1.6em}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.05}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.65em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.65em}{}
+\titleformat{\subsubsection}{\normalsize\itshape\bfseries}{\thesubsubsection}{0.65em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{SPARSER-Style SE(3) Implementation}
+\rhead{Technical Report}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\SO}{\mathrm{SO}}
+\newcommand{\SE}{\mathrm{SE}}
+\newcommand{\RR}{\mathbb{R}}
+\DeclareMathOperator{\skewop}{skew}
+\DeclareMathOperator{\Log}{Log}
+\newcommand{\sym}{\operatorname{sym}}
+\newcommand{\vecop}{\operatorname{vec}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\ip}[2]{\left\langle #1,#2 \right\rangle}
+\newcommand{\trans}{^{\mathsf T}}
+\newcommand{\kappaij}{\kappa_{ij}}
+\newcommand{\tauij}{\tau_{ij}}
+\newcommand{\Rij}{\widetilde R_{ij}}
+\newcommand{\tij}{\widetilde t_{ij}}
+\newcommand{\Qs}{Q_{\mathrm{s}}}
+\newcommand{\Gmat}{G}
+\newcommand{\Bmat}{B}
+\newcommand{\Qcmat}{Q_{\mathrm{c}}}
+\newcommand{\PTCG}{\mathrm{pTCG}}
+\newcommand{\RTR}{\mathrm{RTR}}
+\newcommand{\gTwoO}{\texttt{g2o}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\begin{document}
+
+% -----------------------------------------------------------------------------
+% Front matter
+% -----------------------------------------------------------------------------
+\thispagestyle{empty}
+\begin{center}
+  {\large Research Implementation Report\par}
+  \vspace{5mm}
+  {\LARGE\bfseries SPARSER-Style Variable Projection for\par}
+  {\LARGE\bfseries SE(3) Pose-Graph Optimization\par}
+  \vspace{3mm}
+  {\normalsize Mathematical Formulation, Implementation Architecture, Validation, and Garage-Dataset Evaluation\par}
+  \vspace{4mm}
+  {\normalsize Prathmesh Atkale\quad $\vert$\quad Undergraduate Research Implementation\quad $\vert$\quad 30 November 2026\par}
+\end{center}
+\vspace{2mm}
+\textbf{Scope and status.} This report documents a C++ research prototype that extends a
+SPARSER-style sparse variable-projection architecture from a chordal SE(2) pose-graph model
+to a chordal SE(3) pose-graph model. The implementation analytically eliminates translations,
+applies the resulting Schur operator without explicitly materializing it, and optimizes rotations
+on the product manifold $\SO(3)^n$ using a Riemannian trust-region method with preconditioned
+truncated conjugate gradients. The full nonlinear evaluation uses the \code{parking-garage.g2o}
+dataset with an explicitly documented scalar approximation of its rotational information
+matrices. The results establish a working full-dataset prototype and an internal preconditioner
+ablation; they do not establish exact equivalence to the original anisotropic \gTwoO objective,
+global optimality, or superiority over an external pose-graph solver.
+
+\begin{abstract}
+Pose-graph optimization over $\SE(3)$ combines constrained rotational variables with Euclidean
+translations. For the chordal residual studied here, rotation-matrix entries are constrained to
+$\SO(3)$, while translations enter linearly. This separability makes it possible to eliminate
+translations exactly for each fixed rotation configuration and optimize only over rotations.
+
+The implementation assembles sparse edge coefficient matrices, removes translation gauge freedoms
+through graph-aware anchoring, constructs a sparse full-column-rank translation basis, and factors its
+normal matrix once. The reduced rotation objective is evaluated through a matrix-free Schur-complement
+operator. Its derivatives are applied as products rather than as a dense reduced Hessian. A product
+$\SO(3)^n$ manifold layer supplies tangent projection, Riemannian gradient and Hessian-vector
+products, and an exponential-map retraction. The optimizer uses a Riemannian trust-region outer
+loop and preconditioned truncated conjugate gradients. A second, regularized sparse Cholesky
+factorization serves as the inner-iteration preconditioner.
+
+On the 1,661-pose, 6,275-edge parking-garage graph, the preconditioned run reached the gradient
+tolerance in 42 trust-region iterations and 4,055 pTCG iterations. It reduced the projected objective
+from 27.6833609 to 1.28193204. Relative to identity preconditioning, it used 72.6\% fewer pTCG
+iterations and reduced the measured RTR runtime by 36.1\%. A separate fixed-rotation translation
+experiment compared sparse Cholesky against explicit SparseQR. These are implementation-level
+benchmarks on the current machine and objective, not cross-solver performance claims.
+\end{abstract}
+\vspace{-1mm}
+\textbf{Keywords:} pose-graph optimization, variable projection, Schur complement, sparse Cholesky,
+$\SO(3)$, Riemannian trust region, preconditioned truncated conjugate gradients.
+\clearpage
+
+
+\setcounter{tocdepth}{1}
+\small
+\tableofcontents
+\normalsize
+\clearpage
+
+% -----------------------------------------------------------------------------
+\section{Objective and relationship to the SPARSER method}
+% -----------------------------------------------------------------------------
+
+The objective of this implementation is to carry the central SPARSER idea into a three-dimensional
+pose-graph setting: identify variables that enter the residual linearly, eliminate those variables
+analytically, and evaluate the reduced problem through sparse matrix products and reusable linear
+solves. The conceptual reference is Sanderson et al., \emph{SPARSER: Sparse Variable Projection by
+Exploiting Separable Structure in Robotic Perception}~\cite{sanderson_sparser}.
+
+The computational structure has two distinct stages:
+\begin{enumerate}
+  \item \textbf{Graph-dependent preprocessing.} Assemble the sparse coefficient matrices, identify
+  translation-connected components, remove one translational gauge per component, construct a
+  full-column-rank basis for the translation block, and factor the resulting translation metric.
+  Precompute the reduced quadratic terms required by the Schur operator.
+  \item \textbf{Iterative reduced optimization.} For each rotation iterate, evaluate the matrix-free
+  Schur products, form the Riemannian gradient, approximately solve the tangent-space trust-region
+  subproblem using pTCG, and accept or reject the retracted candidate using the trust-region ratio.
+  Recover translations only after the final rotation estimate is available (or when an intermediate
+  full pose estimate is explicitly needed).
+\end{enumerate}
+
+The SE(3) version preserves this variable-projection structure. The changes are in the pose dimension,
+the chordal rotation residual, the local coefficient blocks, the manifold geometry, and the input
+adapter. The implementation also adds full-graph rotational gauge selection and evaluates the method
+on a three-dimensional \gTwoO dataset. The exact residual used by the optimizer is stated next; it is not
+replaced by a logarithmic or geodesic rotation residual.
+
+\subsection{What changed from SE(2) to SE(3)}
+
+Table~\ref{tab:se2-se3} summarizes the principal dimensional and architectural changes. The
+translation-elimination identity is unchanged in form, but its blocks have three-dimensional
+coordinates and the reduced constrained variable now lies on $\SO(3)^n$.
+
+\begin{table}[ht]
+\centering
+\caption{Main changes from the earlier SE(2) prototype to the SE(3) implementation.}
+\label{tab:se2-se3}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.22\textwidth}XX}
+\toprule
+Aspect & SE(2) implementation & SE(3) implementation \\
+\midrule
+Pose state & $R_i\in\SO(2)$, $t_i\in\RR^2$ & $R_i\in\SO(3)$, $t_i\in\RR^3$ \\
+Rotation residual & $\vecop(R_j-R_i\Rij)\in\RR^4$ & $\vecop(R_j-R_i\Rij)\in\RR^9$ \\
+Translation residual & $t_j-t_i-R_i\tij\in\RR^2$ & $t_j-t_i-R_i\tij\in\RR^3$ \\
+Residual per edge & 6 scalars & 12 scalars \\
+Rotation coordinates & 4 ambient entries per pose & 9 ambient entries per pose \\
+Translation coordinates & 2 per pose & 3 per pose \\
+Manifold & $\SO(2)^n$ & $\SO(3)^n$ \\
+Retraction & planar rotation exponential & $3\times3$ Rodrigues exponential \\
+Global coefficient dimensions & $6m\times4n$ and $6m\times2n$ & $12m\times9n$ and $12m\times3n$ \\
+Input adapter & planar \gTwoO records & \code{VERTEX\_SE3:QUAT}, \code{EDGE\_SE3:QUAT}, and \code{FIX} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The extension is not a mechanical substitution of dimension two by dimension three. In particular,
+the rotational manifold operations, the Kronecker coefficient blocks, the information-matrix
+handling, and the graph gauge structure all require SE(3)-specific implementation and validation.
+
+% -----------------------------------------------------------------------------
+\section{SE(3) pose-graph residual and separable variables}
+% -----------------------------------------------------------------------------
+
+\subsection{Pose states and relative measurements}
+
+For pose $i$, define
+\begin{equation}
+  T_i = (R_i,t_i),\qquad R_i\in\SO(3),\quad t_i\in\RR^3.
+  \label{eq:pose}
+\end{equation}
+For a directed measurement edge $(i,j)$, let $(\Rij,\tij)$ denote the measured relative rotation
+and translation. The implementation uses the following weighted chordal rotation residual and
+relative translation residual:
+\begin{align}
+  r_{R,ij}
+    &= \sqrt{\kappaij}\,\vecop\!\left(R_j-R_i\Rij\right)\in\RR^9,
+    \label{eq:rot-residual}\\
+  r_{t,ij}
+    &= \sqrt{\tauij}\left(t_j-t_i-R_i\tij\right)\in\RR^3.
+    \label{eq:trans-residual}
+\end{align}
+The stacked edge residual is
+\begin{equation}
+  r_{ij} = \begin{bmatrix}r_{R,ij}\\r_{t,ij}\end{bmatrix}\in\RR^{12}.
+  \label{eq:edge-residual}
+\end{equation}
+The edge contribution to the objective is $\norm{r_{ij}}^2$. The scalar weights $\kappaij$ and
+$\tauij$ are incorporated through their square roots.
+
+\textbf{Residual-model invariant.} The rotational term in~\eqref{eq:rot-residual} is the chordal
+matrix residual $\vecop(R_j-R_i\Rij)$. It is retained in the SE(3) implementation. It is not
+substituted by $\Log(\Rij^{\mathsf T}R_i^{\mathsf T}R_j)$, a quaternion difference, or another
+geodesic residual. This distinction matters because the exact coefficient matrices and the variable-
+projection derivation below are tied to the stated residual.
+
+\subsection{Partition into constrained and free variables}
+
+Stack each rotation matrix in column-major order and concatenate all poses:
+\begin{equation}
+ X_c = \begin{bmatrix}\vecop(R_0)\\\vecop(R_1)\\\vdots\\\vecop(R_{n-1})\end{bmatrix}
+ \in\RR^{9n},\qquad
+ X_f = \begin{bmatrix}t_0\\t_1\\\vdots\\t_{n-1}\end{bmatrix}
+ \in\RR^{3n}.
+ \label{eq:variables}
+\end{equation}
+For fixed measurements and scalar weights, every edge residual is affine-linear in these ambient
+variables. With the chosen homogeneous representation, the stacked residual is exactly linear:
+\begin{equation}
+  r = A_cX_c+A_fX_f.
+  \label{eq:global-residual}
+\end{equation}
+For $m$ measurement edges and $n$ poses, the global sparse matrices have dimensions
+\begin{equation}
+  A_c\in\RR^{12m\times9n},\qquad
+  A_f\in\RR^{12m\times3n}.
+  \label{eq:global-dims}
+\end{equation}
+Each edge contributes nonzeros only to the columns of its two incident poses. The matrices are
+therefore assembled directly from local sparse blocks rather than by differentiating a generic
+nonlinear residual at every iteration.
+
+\subsection{Local edge coefficient blocks}
+
+The coefficient construction follows from the column-major vectorization identity
+\begin{equation}
+  \vecop(AXB)=(B^{\mathsf T}\otimes A)\vecop(X).
+  \label{eq:vec-identity}
+\end{equation}
+In particular,
+\begin{align}
+  \vecop(R_i\Rij)&=(\Rij^{\mathsf T}\otimes I_3)\vecop(R_i),\\
+  R_i\tij&=(\tij^{\mathsf T}\otimes I_3)\vecop(R_i).
+\end{align}
+For local constrained ordering
+$X_c^{(ij)}=[\vecop(R_i)^{\mathsf T},\vecop(R_j)^{\mathsf T}]^{\mathsf T}$ and local free
+ordering $X_f^{(ij)}=[t_i^{\mathsf T},t_j^{\mathsf T}]^{\mathsf T}$, the exact edge blocks are
+\begin{equation}
+ A_{c,ij}=
+ \begin{bmatrix}
+  -\sqrt{\kappaij}(\Rij^{\mathsf T}\otimes I_3) & \sqrt{\kappaij}I_9\\
+  -\sqrt{\tauij}(\tij^{\mathsf T}\otimes I_3) & 0_{3\times9}
+ \end{bmatrix}\in\RR^{12\times18},
+ \label{eq:local-ac}
+\end{equation}
+and
+\begin{equation}
+ A_{f,ij}=
+ \begin{bmatrix}
+  0_{9\times3} & 0_{9\times3}\\
+  -\sqrt{\tauij}I_3 & \sqrt{\tauij}I_3
+ \end{bmatrix}\in\RR^{12\times6}.
+ \label{eq:local-af}
+\end{equation}
+These blocks are scattered into the global matrices using the internal pose indices assigned by the
+input adapter. The implementation uses the same column-major convention in coefficient assembly,
+packing, residual evaluation, and manifold operations; mixing row-major and column-major rotation
+vectors would invalidate the Kronecker blocks.
+
+\subsection{Full objective}
+
+After stacking all edges, the full least-squares objective is
+\begin{equation}
+  \min_{X_c\in\SO(3)^n,\;X_f\in\RR^{3n}}
+  \norm{A_cX_c+A_fX_f}^2.
+  \label{eq:full-objective}
+\end{equation}
+The ambient vector $X_c$ is constrained blockwise: each reshaped $3\times3$ block must be a proper
+rotation. The translation vector is unconstrained Euclidean state. The key separability property is
+that, after fixing $X_c$, the remaining problem is a linear least-squares problem in $X_f$.
+
+% -----------------------------------------------------------------------------
+\section{Variable projection and translation elimination}
+% -----------------------------------------------------------------------------
+
+\subsection{Reduced least-squares problem}
+
+For a fixed rotation configuration $X_c$, define the translation subproblem
+\begin{equation}
+  \phi(X_c)=\min_{X_f}\norm{A_cX_c+A_fX_f}^2.
+  \label{eq:translation-min}
+\end{equation}
+The translation optimum is substituted into the objective, leaving a nonlinear optimization over
+$\SO(3)^n$ only. This is variable projection: the eliminated variables are solved optimally at each
+rotation configuration rather than included in the outer nonlinear search.
+
+\subsection{Translation gauge freedom and graph components}
+
+The translation residual depends on relative differences. If a common vector $d\in\RR^3$ is added
+to every translation in one translation-connected component, then every within-component difference
+$t_j-t_i$ remains unchanged. Consequently, $A_f$ has three gauge-null directions per connected
+translation component. Directly forming $A_f^{\mathsf T}A_f$ without handling these null directions
+would produce a singular matrix.
+
+The implementation identifies connected components of the translation graph and selects one anchor
+pose per component. The anchor translation is fixed to zero as a gauge choice, and the remaining
+translations are represented by $3$-vectors relative to that anchor. Isolated poses do not add free
+translation columns to the active translation system. This removes the nullspace before factorization
+and gives a full-column-rank basis for the active translation residual space.
+
+Rotational gauge freedom is a separate issue. The chordal rotation cost is invariant to a common
+left rotation applied to all poses in a connected active pose graph. The SE(3) RTR layer therefore
+holds one rotation anchor fixed per active rotational component. The full Garage benchmark used one
+translation anchor component and one rotational anchor. The benchmark executable selects rotational
+anchors using graph connectivity and respects explicit fixed-pose records when present.
+
+\subsection{Graph-aware translation basis}
+
+After removing translation anchors, the implementation represents the free-variable block as
+\begin{equation}
+  A_f=CD,
+  \label{eq:cr}
+\end{equation}
+where $C$ has full column rank and $D$ maps the original stacked translations to anchor-relative
+coordinates. Define
+\begin{equation}
+  q=DX_f.
+  \label{eq:q-coordinate}
+\end{equation}
+Then the residual becomes
+\begin{equation}
+  r=A_cX_c+Cq.
+  \label{eq:translation-bridge}
+\end{equation}
+This is the translation bridge: the singular, gauge-containing translation parameterization is
+replaced by a lower-dimensional coordinate vector $q$ and a full-column-rank sparse basis $C$.
+The current pose-graph implementation constructs this basis directly from graph incidence and
+anchor structure; it does not require a generic dense rank-revealing factorization to discover the
+basis.
+
+\subsection{Normal equations and translation Cholesky factorization}
+
+For fixed $X_c$, solve
+\begin{equation}
+  q^*(X_c)=\arg\min_q\norm{A_cX_c+Cq}^2.
+  \label{eq:q-min}
+\end{equation}
+The first-order optimality condition is
+\begin{equation}
+  C^{\mathsf T}(A_cX_c+Cq^*)=0.
+\end{equation}
+Precompute the graph-dependent matrices
+\begin{equation}
+  G=C^{\mathsf T}C,\qquad B=A_c^{\mathsf T}C,\qquad Q_c=A_c^{\mathsf T}A_c.
+  \label{eq:precompute}
+\end{equation}
+The optimal reduced translation coordinate is therefore
+\begin{equation}
+  Gq^*=-B^{\mathsf T}X_c,\qquad
+  q^*(X_c)=-G^{-1}B^{\mathsf T}X_c.
+  \label{eq:qstar}
+\end{equation}
+Since $C$ has full column rank,
+\begin{equation}
+  z^{\mathsf T}Gz=z^{\mathsf T}C^{\mathsf T}Cz=\norm{Cz}^2>0
+  \quad\text{for all }z\ne0,
+\end{equation}
+so $G$ is symmetric positive definite. This justifies sparse Cholesky after gauge removal.
+
+The implementation computes a fill-reduced sparse Cholesky factorization, including its permutation:
+\begin{equation}
+  PGP^{\mathsf T}=LL^{\mathsf T}.
+  \label{eq:translation-chol}
+\end{equation}
+The permutation and triangular factors are retained. Each subsequent solve uses the stored
+permutation, a forward substitution with $L$, and a backward substitution with $L^{\mathsf T}$.
+The numerical factorization is reused as long as the graph and weights remain fixed.
+
+\subsection{Reduced objective and implicit Schur complement}
+
+Substituting~\eqref{eq:qstar} into~\eqref{eq:translation-min} gives
+\begin{align}
+ \phi(X_c)
+ &=X_c^{\mathsf T}\left(Q_c-BG^{-1}B^{\mathsf T}\right)X_c,\\
+ Q_s&=Q_c-BG^{-1}B^{\mathsf T}.
+ \label{eq:schur}
+\end{align}
+The matrix $Q_s$ is the reduced Schur complement. It is generally dense even when the original
+pose graph and coefficient matrices are sparse. Explicitly constructing it would lose the sparsity
+advantage that motivates the method. The implementation therefore exposes only its action on a
+vector.
+
+% -----------------------------------------------------------------------------
+\section{Matrix-free Schur products and derivative evaluation}
+% -----------------------------------------------------------------------------
+
+\subsection{Precomputation and online operator application}
+
+The current formulation absorbs the per-edge square-root weights into $A_c$ and $A_f$, so the
+least-squares metric in the stacked residual space is the identity. In a more general weighted
+notation, the corresponding terms would be $C^{\mathsf T}\Omega C$,
+$A_c^{\mathsf T}\Omega C$, and $A_c^{\mathsf T}\Omega A_c$. For the implementation described here,
+$\Omega=I$ after weighting has been applied to the coefficients.
+
+Given a vector $v\in\RR^{9n}$, one reduced Schur product is evaluated as
+\begin{align}
+  y&=B^{\mathsf T}v,\\
+  z&=G^{-1}y,\\
+  Q_sv&=Q_cv-Bz.
+  \label{eq:schur-product}
+\end{align}
+Only sparse matrix-vector products and a solve with the stored sparse Cholesky factor are needed.
+No dense $Q_s$ is formed or stored. The same operator serves the objective, gradient, and
+Hessian-vector product.
+
+\begin{table}[ht]
+\centering
+\caption{Graph-dependent preprocessing versus repeated online work.}
+\label{tab:precompute-online}
+\small
+\begin{tabularx}{\textwidth}{p{0.29\textwidth}Xp{0.22\textwidth}}
+\toprule
+Quantity or operation & Role & Frequency \\
+\midrule
+$A_c,A_f$ & Sparse coefficient matrices for the fixed graph and weights & Once per graph \\
+$C,D$ & Anchored translation basis and coordinate map & Once per graph \\
+$G=C^{\mathsf T}C$, Cholesky factors & Exact translation elimination solve & Once per graph \\
+$B=A_c^{\mathsf T}C$, $Q_c=A_c^{\mathsf T}A_c$ & Reduced-problem sparse terms & Once per graph \\
+$B^{\mathsf T}v$ & Right-hand side for the translation solve & Per operator application \\
+$G^{-1}(B^{\mathsf T}v)$ & Apply stored triangular solves & Per operator application \\
+$Q_cv-Bz$ & Return the matrix-free Schur product & Per operator application \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+If robust reweighting or another process changes edge weights, numerical quantities such as $G$, $B$,
+and $Q_c$ generally need to be updated and refactorized. The sparsity pattern and symbolic ordering
+may remain reusable, but numerical factors from the previous weights cannot automatically be reused.
+
+\subsection{Reduced objective, gradient, and Hessian-vector product}
+
+The reduced objective is quadratic in the ambient rotation vector:
+\begin{equation}
+  \phi(X_c)=X_c^{\mathsf T}Q_sX_c.
+\end{equation}
+Its Euclidean gradient and Hessian action are
+\begin{equation}
+  \nabla_E\phi(X_c)=2Q_sX_c,\qquad
+  H_E[v]=2Q_sv.
+  \label{eq:ambient-derivatives}
+\end{equation}
+The two expressions are evaluated by the matrix-free routine~\eqref{eq:schur-product}. A dense
+$9n\times9n$ reduced Hessian is not required.
+
+\subsection{Recovering translations}
+
+After the optimized rotations $X_c^*$ are obtained, compute
+\begin{equation}
+  q^*=-G^{-1}B^{\mathsf T}X_c^*.
+\end{equation}
+The coordinate map $D$ and the selected component anchors are then used to recover the complete
+translation vector $X_f^*$, with each chosen anchor set to zero. Finally, the implementation
+re-evaluates the original stacked residual $A_cX_c^*+A_fX_f^*$ and compares its squared norm with
+the reduced objective. Agreement is an important integration check: it tests the Schur operator and
+the translation-recovery map together, rather than only testing the reduced scalar cost.
+
+% -----------------------------------------------------------------------------
+\section{Rotation optimization on the product manifold \texorpdfstring{$\SO(3)^n$}{SO(3)^n}}
+% -----------------------------------------------------------------------------
+
+\subsection{Why an explicit manifold layer is required}
+
+The constrained vector stores nine ambient entries per pose, but each valid rotation matrix must obey
+\begin{equation}
+  R_i^{\mathsf T}R_i=I_3,\qquad \det(R_i)=+1.
+  \label{eq:so3-constraints}
+\end{equation}
+Thus the feasible set for the reduced optimization is
+\begin{equation}
+  \mathcal{M}=\underbrace{\SO(3)\times\cdots\times\SO(3)}_{n\text{ pose blocks}}.
+\end{equation}
+The reduced objective is quadratic in the ambient entries, but its feasible set is nonconvex. An
+unconstrained Euclidean optimizer would not preserve~\eqref{eq:so3-constraints}. The SE(3)
+implementation therefore supplies SO(3)-specific tangent operations and retraction routines.
+
+\subsection{Tangent space and projection}
+
+For one rotation $R\in\SO(3)$, a tangent vector at $R$ has the form
+\begin{equation}
+  \eta=R\Omega,\qquad \Omega^{\mathsf T}=-\Omega.
+  \label{eq:tangent}
+\end{equation}
+Define the skew-symmetric projection
+\begin{equation}
+  \skewop(A)=\frac{1}{2}(A-A^{\mathsf T}),\qquad
+  \sym(A)=\frac{1}{2}(A+A^{\mathsf T}).
+\end{equation}
+Under the embedded Frobenius metric, the orthogonal projection of an ambient matrix $G_E$ onto the
+tangent space is
+\begin{equation}
+  \Pi_R(G_E)=R\skewop(R^{\mathsf T}G_E).
+  \label{eq:tangent-projection}
+\end{equation}
+This operation is applied independently to every $3\times3$ pose block. The Riemannian gradient is
+\begin{equation}
+  \operatorname{grad}\phi(X_c)=\Pi_{X_c}(\nabla_E\phi(X_c)).
+  \label{eq:riem-gradient}
+\end{equation}
+
+\subsection{Riemannian Hessian-vector product}
+
+The Riemannian Hessian is not obtained by projecting the Euclidean Hessian action once and stopping.
+The embedded-manifold connection introduces a curvature correction. For each pose block, the
+implementation uses
+\begin{equation}
+ \operatorname{Hess}\phi(X_c)[\eta]
+ =\Pi_{X_c}\!\left(
+   H_E[\eta]-\eta\,\sym\!\left(X_c^{\mathsf T}\nabla_E\phi(X_c)\right)
+ \right),
+ \label{eq:riem-hessian}
+\end{equation}
+where the products and symmetric correction are evaluated blockwise for each $3\times3$ rotation
+matrix. The ambient Hessian action $H_E[\eta]=2Q_s\eta$ is applied through the matrix-free Schur
+operator. This provides the second-order product needed by the trust-region subproblem without
+assembling a dense Riemannian Hessian.
+
+\subsection{Exponential-map retraction}
+
+Given a tangent vector $\eta=R\Omega$, the update is
+\begin{equation}
+  R_{\mathrm{new}}=R\exp(\alpha\Omega),\qquad
+  \Omega=\skewop(R^{\mathsf T}\eta),
+  \label{eq:so3-retraction}
+\end{equation}
+where $\alpha$ is the step length. For $\Omega=[\omega]_{\times}$ and
+$\theta=\norm{\omega}$, the Rodrigues formula is
+\begin{equation}
+  \exp(\Omega)=I_3+\frac{\sin\theta}{\theta}\Omega
+  +\frac{1-\cos\theta}{\theta^2}\Omega^2,
+  \label{eq:rodrigues}
+\end{equation}
+with the usual Taylor limits used near $\theta=0$. This update preserves orthogonality and
+determinant $+1$ up to floating-point error. A projection-based vector transport is also implemented
+for moving tangent vectors between iterates; it is not represented as exact parallel transport.
+
+\subsection{Rotational gauge anchoring}
+
+The chordal rotation residual is unchanged if every rotation in a connected active component is
+left-multiplied by the same $S\in\SO(3)$. Therefore, the rotation problem has a global rotational
+gauge. The RTR wrapper accepts a set of fixed rotation poses; their nine ambient tangent coordinates
+are zeroed in the optimization step. The full Garage benchmark determines one anchor per active
+component using a disjoint-set connectivity pass over edges with active rotational or translational
+weight. For the supplied Garage graph, one active rotational component was found and one rotation
+anchor was fixed.
+
+% -----------------------------------------------------------------------------
+\section{Preconditioned truncated CG and the RTR outer loop}
+% -----------------------------------------------------------------------------
+
+\subsection{Tangent-space trust-region subproblem}
+
+At a current point $X_c\in\mathcal{M}$, define the tangent-space quadratic model
+\begin{equation}
+  m(\eta)=\ip{g}{\eta}+\frac{1}{2}\ip{\eta}{H[\eta]},
+  \qquad \eta\in T_{X_c}\mathcal{M},\quad \norm{\eta}\leq\Delta,
+  \label{eq:tr-model}
+\end{equation}
+where $g$ is the Riemannian gradient, $H[\eta]$ is the Riemannian Hessian-vector product, and
+$\Delta$ is the trust-region radius. pTCG approximately minimizes this model using only products
+with the Hessian and the selected preconditioner.
+
+The truncated CG iteration can terminate when the linear residual is sufficiently small, the
+trust-region boundary is reached, negative or numerically negligible curvature is detected, or an
+iteration limit is reached. On detecting negative curvature, the step is truncated to the trust-region
+boundary rather than continuing an unstable unconstrained CG iteration. The same generic pTCG
+solver is used with different preconditioner operators, allowing the identity and regularized-Cholesky
+experiments to share the outer optimization code.
+
+\subsection{Riemannian trust-region outer loop}
+
+The RTR algorithm repeats the following operations:
+\begin{enumerate}
+  \item evaluate the reduced objective and Riemannian gradient;
+  \item approximately solve the tangent-space model with pTCG;
+  \item retract the tangent step to obtain a feasible rotation candidate;
+  \item evaluate the candidate objective and calculate actual versus predicted reduction;
+  \item accept or reject the candidate according to the agreement ratio;
+  \item update the trust-region radius and test the stopping criteria.
+\end{enumerate}
+The agreement ratio is
+\begin{equation}
+  \rho=\frac{\phi(X_c)-\phi(\operatorname{Retr}_{X_c}(\eta))}{-m(\eta)}.
+  \label{eq:rho}
+\end{equation}
+Poor agreement causes rejection and a smaller radius; good agreement allows acceptance and may
+permit the radius to expand. This is a trust-region mechanism, not a Levenberg--Marquardt damping
+step.
+
+For numerically small candidate steps, subtracting two nearly equal squared objective values can
+lose precision. Where the projected residual representation is available, the implementation can
+compute the change using residual differences. If $r(X_c)$ denotes the residual after translation
+elimination and $\Delta r=r(X_c+\Delta X_c)-r(X_c)$ in ambient coordinates, then
+\begin{equation}
+ \norm{r(X_c)}^2-\norm{r(X_c)+\Delta r}^2
+ =-2r(X_c)^{\mathsf T}\Delta r-\norm{\Delta r}^2.
+ \label{eq:stable-reduction}
+\end{equation}
+This identity avoids a direct subtraction of two nearly equal squared norms.
+
+% -----------------------------------------------------------------------------
+\section{Regularized Cholesky preconditioning}
+% -----------------------------------------------------------------------------
+
+The translation Cholesky factorization and the pTCG preconditioner are two different objects with
+different purposes. The first makes translation elimination exact. The second approximately improves
+the conditioning of the tangent-space linear solves in the RTR inner loop.
+
+Construct the full coefficient matrix and its quadratic matrix
+\begin{equation}
+  A=\begin{bmatrix}A_c&A_f\end{bmatrix},\qquad Q=A^{\mathsf T}A.
+  \label{eq:full-Q}
+\end{equation}
+Choose a positive regularization $\mu$ and factor
+\begin{equation}
+  Q_\mu=Q+\mu I=L_pL_p^{\mathsf T},\qquad
+  P_\mu=Q_\mu^{-1}.
+  \label{eq:preconditioner-factor}
+\end{equation}
+The regularization makes the matrix strictly positive definite and controls a conservative
+condition estimate. The implementation uses a Gershgorin row-sum upper bound to choose $\mu$
+for a target condition-number upper bound below $10^6$. The bound is a conservative estimate, not
+an exact measured spectral condition number.
+
+The reduced pTCG vector has only the constrained rotation dimension. To apply the full-space
+preconditioner, it is bottom-padded:
+\begin{equation}
+  \widehat b=\begin{bmatrix}b_c\\0\end{bmatrix},\qquad
+  \widehat z=Q_\mu^{-1}\widehat b.
+  \label{eq:padding}
+\end{equation}
+The constrained rotation block is extracted and projected onto the current product-manifold tangent
+space; gauge-anchor coordinates are kept fixed. The factorization is built once per RTR solve and
+reused throughout the inner pTCG iterations.
+
+\begin{table}[ht]
+\centering
+\caption{The two sparse Cholesky factorizations must not be conflated.}
+\label{tab:two-cholesky}
+\small
+\begin{tabularx}{\textwidth}{p{0.25\textwidth}p{0.27\textwidth}X}
+\toprule
+Factorization & Matrix & Purpose \\
+\midrule
+Translation factorization & $G=C^{\mathsf T}C$ & Exact conditional elimination of free translations and application of the matrix-free Schur operator. \\
+RTR preconditioner & $Q+\mu I$ & Approximate inverse used to reduce work in the pTCG trust-region subproblem. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Implementation note.} The full preconditioner acts in the ambient coefficient space, not
+on an explicitly formed reduced Schur matrix. Its factorization has a nontrivial setup and memory
+cost. The Garage benchmark includes its construction in the measured RTR time; peak memory was
+not recorded in the current experiment.
+
+% -----------------------------------------------------------------------------
+\section{Implementation organization and reuse from the SE(2) prototype}
+% -----------------------------------------------------------------------------
+
+\subsection{Repository organization}
+
+The SE(3) implementation is isolated under \path{prototypes/sparser_varpro/}. The earlier SE(2)
+modules remain separate; the SE(3) work does not replace the existing SE(2) residual or optimizer.
+The main implementation areas are:
+
+\begin{description}[style=nextline,leftmargin=2.5cm]
+  \item[State and edge model] \path{sparser_varpro_se3_state.hpp} defines SE(3) pose and relative-measurement structures, including scalar $\kappa$ and $\tau$ weights.
+  \item[Edge coefficients] \path{sparser_varpro_se3_coefficients.hpp/.cpp} constructs the local $12\times18$ and $12\times6$ coefficient blocks and checks them against direct residual evaluation.
+  \item[Graph assembly] \path{sparser_varpro_se3_graph.hpp/.cpp} assembles global sparse $A_c$ and $A_f$ and provides packing and evaluation routines.
+  \item[Translation elimination] \path{sparser_varpro_se3_translation.hpp/.cpp} identifies translation components, selects anchors, constructs the basis $C$, and stores the sparse Cholesky factorization of $G$.
+  \item[Reduced problem] \path{sparser_varpro_se3_reduced.hpp/.cpp} builds $Q_c$ and $B$, applies the matrix-free Schur operator, evaluates the reduced objective and derivatives, and recovers translations.
+  \item[Input adapter] \path{sparser_varpro_se3_g2o_dataset.hpp/.cpp} parses SE(3) vertices, relative-pose edges, fixed-pose records, and the full $6\times6$ edge information matrix.
+  \item[Manifold] \path{sparser_varpro_se3_manifold.hpp/.cpp} implements SO(3) tangent projection, Riemannian derivatives, Rodrigues retraction, vector transport, and product-space norms.
+  \item[Preconditioner] \path{sparser_varpro_se3_preconditioner.hpp/.cpp} constructs and applies the regularized full-space sparse Cholesky preconditioner.
+  \item[RTR wrapper] \path{sparser_varpro_se3_rtr.hpp/.cpp} couples the SE(3) reduced objective and SO(3) manifold with the pTCG/RTR loop.
+\end{description}
+
+The principal benchmark programs are \path{benchmark_sparser_varpro_se3_garage.cpp} for the
+fixed-rotation translation comparison and \path{benchmark_sparser_varpro_se3_garage_full.cpp}
+for the full nonlinear Garage experiment. Tests are grouped by implementation component under
+\path{prototypes/sparser_varpro/tests/}. The prototype has its own CMake target and isolated build
+directory, \path{build/sparser_varpro_se3/}.
+
+\subsection{What was reused}
+
+The extension reuses the architecture and generic numerical machinery where the mathematical
+structure is dimension-independent:
+\begin{itemize}
+  \item the variable-projection decomposition into constrained and linearly eliminable variables;
+  \item the graph-aware anchored translation basis and the $C^{\mathsf T}C$ sparse-Cholesky solve pattern;
+  \item the matrix-free Schur-product design and reuse of graph-dependent preprocessing;
+  \item the generic pTCG iteration and RTR trust-region logic, with the SE(3) wrapper supplying new
+  SO(3) projections, Hessian-vector products, and retractions;
+  \item the regularized-Cholesky preconditioning strategy, implemented for the SE(3) coefficient
+  dimensions and tested independently.
+\end{itemize}
+
+The pTCG implementation originated in the earlier shared prototype and retains legacy SE(2)-named
+symbols in parts of its interface. The algorithm itself is used as a generic vector-space inner solver;
+the SE(3) wrapper supplies the model and manifold operations. This naming detail is an implementation
+history issue, not a claim that the SE(2) manifold code is being used for three-dimensional rotations.
+
+\subsection{What had to be implemented specifically for SE(3)}
+
+The edge coefficients, graph dimensions, $3\times3$ rotation vectorization, SO(3) tangent-space
+operations, Rodrigues retraction, SE(3) \gTwoO loader, and rotation-gauge handling are SE(3)-specific.
+The earlier SO(2) manifold and SE(2) edge residual are not reused as substitutes. In particular,
+all derivative checks and feasibility checks were repeated for the $3\times3$ manifold. The existing
+SE(2) implementation remains available as a separate prototype and regression reference.
+
+\subsection{Input adapter and information-matrix scope}
+
+The adapter reads \code{VERTEX\_SE3:QUAT}, \code{EDGE\_SE3:QUAT}, and \code{FIX} records. It
+maps sorted original vertex identifiers to contiguous internal indices, converts the input quaternion
+ordering into rotation matrices, and preserves the complete $6\times6$ information matrix associated
+with each edge. The current translation-elimination path requires the translational $3\times3$
+information block to be isotropic, $\tau_{ij}I_3$, and requires the translation--rotation cross block
+to be zero. These conditions allow the scalar-weighted translation residual in~\eqref{eq:trans-residual}
+to represent the translational information exactly.
+
+The rotational information block $\Omega_{R,ij}$ is retained by the parser but is generally anisotropic
+and may contain off-diagonal terms. The present chordal residual uses one scalar $\kappa_{ij}$ per
+edge. For the Garage experiment, it is set to the trace-based isotropic approximation
+\begin{equation}
+  \kappa_{ij}=\frac{\tr(\Omega_{R,ij})}{6}.
+  \label{eq:kappa-scalarization}
+\end{equation}
+To interpret this choice, let a small rotation error be parameterized by $\delta\in\RR^3$. Locally,
+\begin{equation}
+  \norm{R(\delta)-I_3}_F^2\approx 2\norm{\delta}^2.
+\end{equation}
+The average directional quadratic weight of $\delta^{\mathsf T}\Omega_R\delta$ is
+$\tr(\Omega_R)\norm{\delta}^2/3$. Matching this average to the scalar chordal approximation
+$2\kappa\norm{\delta}^2$ yields~\eqref{eq:kappa-scalarization}.
+
+This is an isotropic average approximation. It does \emph{not} reproduce the original anisotropic
+rotational likelihood or its direction-dependent weighting. The chordal residual itself remains
+unchanged; the approximation is in mapping each full rotational information block to one scalar.
+For the Garage data, the resulting values ranged from $1.33333374$ to $2.00742333$, with no zero
+rotational weights in the reported run. Any comparison against native \gTwoO or another solver must
+therefore use a matching scalarized objective, or explicitly account for the objective mismatch.
+
+\subsection{Where QR and LDLT fit}
+
+SparseQR and LDLT are relevant comparison tools, but they are not the two Cholesky factorizations
+used by the main SE(3) implementation:
+\begin{itemize}
+  \item \textbf{SparseQR} factors a sparse rectangular least-squares matrix and avoids explicitly
+  forming normal equations. It is used as an explicit reference in the fixed-rotation translation
+  benchmark. The current graph-aware $C$ basis is constructed directly from connectivity and anchor
+  structure rather than by running a generic QR factorization.
+  \item \textbf{LDLT} factors a symmetric matrix into lower, diagonal, and upper factors. It is a
+  possible tool for symmetric systems, but it is not the translation factorization in this prototype.
+  \item \textbf{Sparse Cholesky} is used for the SPD translation metric $G=C^{\mathsf T}C$ and,
+  separately, for the regularized preconditioner matrix $Q+\mu I$.
+\end{itemize}
+The present report includes a direct SparseQR-versus-Cholesky comparison for the translation
+subproblem. It does not yet include a full nonlinear, objective-matched comparison against CORA
+GN/LM, SE-Sync, GTSAM, or another external optimizer.
+
+% -----------------------------------------------------------------------------
+\section{Experimental platform and software configuration}
+% -----------------------------------------------------------------------------
+
+The build and test results in this report were reproduced in the following environment. Hardware and
+software versions are recorded to make the timings interpretable and to provide a baseline for later
+reproduction:
+
+\begin{center}
+\small
+\begin{tabularx}{0.94\textwidth}{>{\raggedright\arraybackslash}p{0.30\textwidth}X}
+\toprule
+Item & Recorded configuration \\
+\midrule
+Operating environment & Ubuntu 22.04-based Linux environment; kernel
+  \code{6.8.0-138-generic}; \code{x86\_64} \\
+CPU & 13th Gen Intel Core i5-13420H; 8 physical cores; 2 hardware threads per core \\
+Memory & 15 GiB reported system memory \\
+C++ compiler & GCC \code{11.4.0} (Ubuntu 22.04 package) \\
+CMake & \code{3.22.1} \\
+Eigen & \code{3.4.0-2ubuntu2} \\
+SuiteSparse & \code{5.10.1+dfsg-4build1} \\
+Build configuration & CMake \code{Release}; \code{BUILD\_TESTING=ON} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The environment check also recorded 1.3 GiB available memory and a fully allocated 2 GiB swap
+at the time the system snapshot was taken. This is a transient resource snapshot, not a measurement
+of memory pressure during each benchmark run. Peak memory was not instrumented, so no peak-memory
+claim is made. Benchmark timings should be interpreted as machine- and load-dependent measurements.
+
+The isolated prototype is configured and tested with:
+\begin{lstlisting}[basicstyle=\ttfamily\small,breaklines=true]
+cmake -S prototypes/sparser_varpro \\
+      -B build/sparser_varpro_se3 \\
+      -DCMAKE_BUILD_TYPE=Release \\
+      -DBUILD_TESTING=ON
+cmake --build build/sparser_varpro_se3 -j"$(nproc)"
+ctest --test-dir build/sparser_varpro_se3 --output-on-failure
+\end{lstlisting}
+
+% -----------------------------------------------------------------------------
+\section{Validation strategy and component-level evidence}
+% -----------------------------------------------------------------------------
+
+The implementation was developed component by component so that the matrix construction, variable
+elimination, manifold calculus, and optimizer could be checked independently. The isolated SE(3)
+test suite contains eight tests. The final Release build and test rerun on 30 November 2026 passed
+all eight tests (0 failures; CTest-reported total test time 0.07 s):
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.39\textwidth}X}
+\toprule
+Test & Main property checked \\
+\midrule
+\path{sparser_varpro_se3_coefficients} & Local coefficient blocks and direct residual parity \\
+\path{sparser_varpro_se3_graph} & Global sparse assembly, dimensions, and indexing \\
+\path{sparser_varpro_se3_translation} & Components, anchors, basis reconstruction, and Cholesky solves \\
+\path{sparser_varpro_se3_reduced} & Reduced objective, matrix-free products, derivatives, and translation recovery \\
+\path{sparser_varpro_se3_g2o_dataset} & SE(3) input parsing and information-matrix checks \\
+\path{sparser_varpro_se3_manifold} & SO(3) tangent, projection, Hessian, and retraction checks \\
+\path{sparser_varpro_se3_rtr} & Trust-region behavior and objective decrease on synthetic data \\
+\path{sparser_varpro_se3_preconditioner} & Dense-reference solve, symmetry, and positive-definite behavior \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Coefficient and graph checks}
+
+For each edge, the generated coefficient block is checked against direct evaluation of the chordal
+rotation and translation residual. This checks the Kronecker ordering, signs, local pose-column
+mapping, and square-root weights. The global graph test checks that the edge blocks scatter into the
+expected sparse dimensions and that packed ambient variables reproduce the direct graph residual.
+
+\subsection{Translation elimination and reduced-operator checks}
+
+Translation tests include connected, disconnected, and isolated-pose cases. They check that one
+anchor is selected per translation-connected component, that the reduced basis reconstructs the
+translation block, and that the stored factorization solves the reduced normal equations. The reduced
+problem test forms a dense Schur reference on a small synthetic graph and compares it against the
+matrix-free operator on multiple test vectors. It also compares the reduced cost against explicit
+translation minimization, checks the recovered translations, and verifies the ambient gradient and
+Hessian-vector products against finite differences or dense reference calculations.
+
+The dense Schur construction is a small-problem unit-test reference only. A Garage-scale dense-versus-
+matrix-free memory or runtime benchmark has not been performed and is not claimed here.
+
+\subsection{SO(3), preconditioner, and RTR checks}
+
+The SO(3) tests check tangent membership, projection, retraction feasibility, and derivative actions.
+Representative finite-difference errors for the SO(3) gradient/Hessian checks were on the order of
+$10^{-11}$. The RTR preconditioner test compares its application against a dense reference solve
+and checks symmetry and positive-definite behavior. The synthetic RTR test checks objective decrease,
+rotation feasibility, and stopping behavior. Finally, the Garage run provides an end-to-end check
+that the reduced objective and the recovered full residual agree to the displayed precision.
+
+\subsection{Full-graph feasibility diagnostics}
+
+For the preconditioned Garage solution, the maximum reported orthogonality error was
+$3.94\times10^{-15}$ and the maximum determinant error was $3.44\times10^{-15}$. These values
+support the claim that the final rotation matrices remained on $\SO(3)$ up to floating-point error.
+The identity-preconditioned run reported corresponding errors of $7.16\times10^{-15}$ and
+$6.00\times10^{-15}$.
+
+% -----------------------------------------------------------------------------
+\section{Benchmark 1: fixed-rotation translation solve}
+% -----------------------------------------------------------------------------
+
+\subsection{Experiment design}
+
+The first Garage experiment isolates the linear translation subproblem. Rotations are held fixed and
+the rotational weight is set to zero for this benchmark. The test therefore compares two ways of
+solving the same anchored translation least-squares problem:
+\begin{enumerate}
+  \item factorize the reduced SPD normal matrix $G=C^{\mathsf T}C$ using sparse Cholesky and reuse
+  the factors for multiple right-hand sides;
+  \item explicitly factor the rectangular translation basis $C$ using SparseQR and solve the
+  corresponding least-squares systems.
+\end{enumerate}
+This is a fixed-rotation translation comparison. It is not a comparison of full nonlinear pose-graph
+optimizers and should not be reported as an end-to-end optimizer speedup.
+
+\subsection{Problem dimensions}
+
+The dataset contains 1,661 vertices and 6,275 edges. The assembled full coefficient dimensions for
+the SE(3) residual are $A_c\in\RR^{75300\times14949}$ and
+$A_f\in\RR^{75300\times4983}$. With one translation anchor and 1,660 free translation poses,
+the reduced basis has $4,980$ columns. The reported basis dimensions are
+$C\in\RR^{75300\times4980}$, with $18,825$ active translation rows after zero rows are removed
+for the QR solve. The matrix $C$ had 37,647 nonzeros and $G$ had 42,624 nonzeros.
+
+\subsection{Measured factorization and repeated-solve timings}
+
+\begin{table}[ht]
+\centering
+\caption{Fixed-rotation translation benchmark on the parking-garage graph.}
+\label{tab:translation-benchmark}
+\small
+\begin{tabularx}{\textwidth}{Xrr}
+\toprule
+Metric & Sparse Cholesky on $G$ & SparseQR on $C$ \\
+\midrule
+Factorization time & $1.819$ ms & $22,984.194$ ms \\
+Eight-RHS solve time (total) & $0.786$ ms & $277.398$ ms \\
+Mean solve time per RHS & $0.0983$ ms & $34.6747$ ms \\
+\bottomrule
+\end{tabularx}
+\end{table}
+The reported Cholesky factorization was approximately $12,636$ times faster than the explicit SparseQR
+factorization in this run. Across eight repeated right-hand sides, the Cholesky solve path was
+approximately $352.7$ times faster in aggregate. The graph assembly took $3.324$ ms and the
+translation-factor setup stage took $8.647$ ms in this benchmark executable.
+
+Both approaches reported the same squared residual cost, $17.325848$, to the displayed precision;
+the solution and stationarity diagnostics also agreed to the reported precision. This is the expected
+numerical behavior when both methods solve the same anchored least-squares problem.
+
+\subsection{Interpretation and numerical caveat}
+
+The result demonstrates that, for this graph and implementation, the graph-aware construction of
+$G$ followed by sparse Cholesky is substantially cheaper than explicitly factoring the rectangular
+basis with SparseQR. The repeated-right-hand-side result is especially relevant to variable projection,
+because the translation solve is invoked as part of repeated Schur products while the graph and
+weights remain fixed.
+
+However, forming normal equations squares the condition number in the 2-norm:
+$\kappa_2(C^{\mathsf T}C)=\kappa_2(C)^2$ when $C$ has full column rank. QR is generally more
+numerically robust for ill-conditioned least-squares systems. The timing comparison should therefore
+be read together with the reconstruction, solution, cost, and stationarity checks; it does not imply
+that normal equations are uniformly preferable for every graph or conditioning regime. Timings are
+specific to the current hardware, Eigen/SuiteSparse configuration, build mode, and measured run.
+
+% -----------------------------------------------------------------------------
+\section{Benchmark 2: full nonlinear Garage optimization}
+% -----------------------------------------------------------------------------
+
+\subsection{Dataset and objective construction}
+
+The full nonlinear experiment uses \path{data/se3/parking-garage.g2o}. The parser reported 1,661
+vertices, 6,275 edges, no unknown record types, and no edge references to missing vertices. The
+translational information blocks were isotropic and the translation--rotation cross blocks were zero,
+so the translational scalar weighting $\tau_{ij}$ was extracted from the input without the trace-based
+approximation required for the rotational terms.
+
+The rotational information blocks were not generally isotropic: they contained anisotropy and
+nonzero off-diagonal terms. For this experiment, the scalar chordal weight was set to
+$\kappa_{ij}=\tr(\Omega_{R,ij})/6$. The resulting weights ranged from $1.33333374$ to
+$2.00742333$. Thus, the experiment optimizes the stated chordal residual with trace-scalarized
+rotational information. It does not reproduce the original full anisotropic $6\times6$ \gTwoO edge
+objective exactly.
+
+\subsection{Initialization and reported quantities}
+
+The full benchmark starts from the input poses, constructs the reduced problem, and analytically
+projects the translations for the initial rotation configuration. The input-pose full cost was
+$1.67285692\times10^4$, while the initial projected objective after translation elimination was
+$27.6833609$. RTR progress and objective-reduction percentages below are referenced to the latter,
+because it is the actual reduced objective at the initial rotation state.
+
+Two configurations were run on the same graph and objective:
+\begin{itemize}
+  \item \textbf{Identity:} identity preconditioning for the pTCG inner solves;
+  \item \textbf{Regularized Cholesky:} the full-space $Q+\mu I$ preconditioner described in
+  Section~\ref{sec:garage-comparison}.
+\end{itemize}
+
+\subsection{Full nonlinear results}
+
+\begin{table}[ht]
+\centering
+\caption{Full nonlinear Garage result: identity versus regularized-Cholesky preconditioning.}
+\label{tab:garage-full}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.37\textwidth}rr}
+\toprule
+Metric & Identity & Regularized Cholesky \\
+\midrule
+RTR convergence status & No; iteration cap & Yes; gradient tolerance \\
+RTR iterations & 100 & 42 \\
+Accepted / rejected steps & 100 / 0 & 40 / 2 \\
+pTCG iterations (total) & 14,814 & 4,055 \\
+Final reduced objective & 1.28195814 & 1.28193204 \\
+Final full residual cost & 1.28195814 & 1.28193204 \\
+Final gradient norm & $6.4271\times10^{-4}$ & $9.2143\times10^{-8}$ \\
+RTR runtime & 18.3505 s & 11.7290 s \\
+Total reported runtime & 18.4239 s & 11.7989 s \\
+Maximum orthogonality error & $7.16\times10^{-15}$ & $3.94\times10^{-15}$ \\
+Maximum determinant error & $6.00\times10^{-15}$ & $3.44\times10^{-15}$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The regularized-Cholesky run reached the stopping tolerance of $10^{-7}$ with a final gradient norm
+of $9.2143\times10^{-8}$. It completed 42 RTR iterations, with 40 accepted and two rejected steps.
+The identity-preconditioned run reached its 100-iteration limit without meeting the same gradient
+tolerance. Both runs reduced the projected objective to approximately $1.282$.
+
+For the preconditioned solution, the final objective decomposed into a rotational contribution of
+$0.0332993408$ and a translational contribution of $1.24863270$, summing to $1.28193204$.
+The reduced objective and the cost recomputed from the recovered full translations agreed to the
+displayed precision. The projected objective decreased from $27.6833609$ to $1.28193204$, a
+reduction of approximately $95.37\%$.
+
+\subsection{Effect of preconditioning}\label{sec:garage-comparison}
+
+The measured reduction in inner iterations is
+\begin{equation}
+  1-\frac{4,055}{14,814}\approx72.63\%.
+\end{equation}
+The RTR iteration count decreased from the 100-iteration cap to 42 iterations, a 58\% reduction
+in the number of outer iterations. The measured RTR runtime decreased from $18.3505$ s to
+$11.7290$ s, corresponding to approximately 36.1\% lower runtime (about $1.56\times$ faster).
+The total reported runtime decreased from $18.4239$ s to $11.7989$ s. The RTR timing includes
+construction of the regularized preconditioner inside the optimizer call, so the reported gain is not
+obtained by excluding its setup from the timed interval.
+
+The final costs differ by only $2.61\times10^{-5}$, approximately $0.00204\%$ of the identity
+run's final cost. The preconditioned run's gradient norm is about $6.98\times10^3$ times smaller.
+These results indicate that the preconditioner materially reduces the pTCG work and enables the
+reported run to satisfy the stopping tolerance. They do not prove that the two runs reached the same
+mathematical minimizer: the identity run did not converge under the stated criterion, and RTR is a
+local method.
+
+\subsection{Timing breakdown and output artifacts}
+
+For the full nonlinear benchmark, the recorded setup stages for the preconditioned run were:
+\begin{itemize}
+  \item dataset loading: $31.803$ ms;
+  \item sparse graph assembly: $7.237$ ms;
+  \item translation factorization: $7.251$ ms;
+  \item reduced-problem construction: $8.340$ ms;
+  \item RTR optimization call: $11.7290$ s, including preconditioner construction.
+\end{itemize}
+The benchmark writes the recovered pose estimates to a CSV file, a per-edge weight diagnostic CSV,
+and a text summary. Separate outputs were produced for the identity and regularized-Cholesky runs.
+The report records the principal metrics here so the numerical conclusions do not depend on opening
+those files.
+
+\subsection{What this benchmark establishes}
+
+The end-to-end run demonstrates that the SE(3) coefficient assembly, anchored translation
+factorization, matrix-free reduced objective, SO(3) RTR optimizer, translation recovery, and
+regularized-Cholesky preconditioner operate together on the complete 1,661-pose Garage graph. It
+also provides an internal preconditioner ablation on a fixed objective and dataset.
+
+It does not establish a global optimum, exact equivalence to the full anisotropic input information,
+or a speedup over an external solver. The identity run is a useful ablation but not a converged
+baseline under the reported gradient tolerance. The timings are single-run measurements; repeated
+trials and variability statistics have not yet been collected.
+
+% -----------------------------------------------------------------------------
+\section{Scope limitations and next research steps}
+% -----------------------------------------------------------------------------
+
+The current results should be presented with the following boundaries:
+\begin{enumerate}
+  \item \textbf{Rotational information approximation.} The Garage rotational information matrices
+  are anisotropic and may contain off-diagonal terms. The current chordal objective uses the scalar
+  trace approximation $\kappa_{ij}=\tr(\Omega_{R,ij})/6$. The original residual form is preserved,
+  but the full anisotropic likelihood is not represented exactly.
+  \item \textbf{Translation information assumptions.} The current translation model requires an
+  isotropic translational block $\tau_{ij}I_3$ and zero translation--rotation cross information. The
+  Garage file satisfies these conditions. Datasets with correlated translation information or
+  nonzero translation--rotation coupling need a more general weighted formulation.
+  \item \textbf{External optimizer comparison.} No objective-matched full nonlinear comparison
+  against CORA GN/LM, SE-Sync, GTSAM, or another external solver has been completed. The SparseQR
+  comparison in this report is limited to the fixed-rotation translation subproblem.
+  \item \textbf{Memory and scaling measurements.} Peak memory, factor fill statistics for all
+  stages, and scaling across a dataset family have not been measured. The full-space preconditioner
+  requires an additional sparse factorization and may become a limiting resource on larger graphs.
+  \item \textbf{Repeated-run statistics.} The nonlinear Garage identity and preconditioned results
+  are reported as individual runs. Multiple seeds, timing distributions, and sensitivity to initial
+  rotation perturbations remain to be evaluated.
+  \item \textbf{Local optimization only.} RTR is a local Riemannian optimization method. Exact
+  translation elimination for fixed rotations does not make the reduced rotation problem convex and
+  does not certify global optimality.
+  \item \textbf{Prototype status.} The SE(3) modules are isolated under the prototype tree. They
+  have not been integrated as a production optimizer in the main CORA code path.
+  \item \textbf{Robust losses.} An outer IRLS robust-loss loop is not part of the current benchmark.
+  Changing weights would require updating numerical reduced matrices and the translation
+  factorization, although symbolic sparsity structures could often be reused.
+\end{enumerate}
+
+The next research steps should prioritize stronger validation rather than adding optimizer features
+without matched evidence:
+\begin{enumerate}
+  \item extend the weighted residual formulation to preserve the full rotational information and,
+  where necessary, translation--rotation correlations while retaining the desired chordal residual;
+  \item perform objective-matched comparisons against the existing CORA GN/LM, SparseQR/Schur-PCG,
+  and suitable external pose-graph baselines;
+  \item repeat the Garage experiments across initializations and record runtime distributions, peak
+  resident memory, factorization fill, and per-stage timing;
+  \item evaluate additional SE(3) graphs with different sizes, connectivity patterns, and information
+  structures;
+  \item profile the full-space preconditioner and investigate alternatives if its memory or setup
+  cost becomes dominant;
+  \item freeze the current implementation and test evidence before production integration.
+\end{enumerate}
+
+% -----------------------------------------------------------------------------
+\section{Technical discussion questions}
+% -----------------------------------------------------------------------------
+
+\begin{enumerate}
+  \item \textbf{Why can translations be eliminated?} For fixed rotations, the chosen translation
+  residual is linear in the translation variables. After removing the translation gauge, its
+  least-squares optimum is an SPD solve.
+  \item \textbf{Why is $G=C^{\mathsf T}C$ positive definite?} The anchored basis $C$ has full
+  column rank, so $z^{\mathsf T}Gz=\norm{Cz}^2>0$ for nonzero $z$.
+  \item \textbf{Why introduce a translation basis?} The original translation block contains one
+  three-dimensional gauge per connected component. The basis replaces this singular parameterization
+  with independent anchor-relative coordinates.
+  \item \textbf{Why not form the Schur complement?} $Q_s$ is generally dense. Its action can be
+  computed through sparse products and the stored translation Cholesky solve.
+  \item \textbf{Why are there two Cholesky factorizations?} $G=C^{\mathsf T}C$ performs exact
+  conditional translation elimination; $Q+\mu I$ supplies a preconditioner for the pTCG inner
+  iterations.
+  \item \textbf{What changed from SE(2) to SE(3)?} The residual grows from six to twelve entries
+  per edge, the ambient rotation block grows from four to nine entries, the manifold changes from
+  $\SO(2)^n$ to $\SO(3)^n$, and the SE(3) parser, coefficient blocks, gauge handling, and Rodrigues
+  retraction must be implemented and tested.
+  \item \textbf{What was reused?} The separable least-squares architecture, graph-aware translation
+  elimination pattern, matrix-free Schur evaluation, and generic pTCG/RTR algorithmic structure.
+  The SO(2) edge and manifold routines were not used in place of SE(3)-specific code.
+  \item \textbf{Does the Garage experiment use the full input rotational information?} No. The
+  parser retains the full matrices, but the reported benchmark uses the trace-based scalar
+  approximation in~\eqref{eq:kappa-scalarization}. Translation information is represented exactly
+  under the file's isotropic and uncoupled translation-block assumptions.
+  \item \textbf{What does the preconditioner result establish?} On this benchmark, it reduced pTCG
+  work and RTR runtime and enabled convergence to the stated gradient tolerance. It does not prove
+  universal speedup or superiority over external solvers.
+  \item \textbf{Does the method guarantee a global optimum?} No. The translations are minimized
+  exactly conditional on rotations, but the reduced problem on $\SO(3)^n$ remains nonconvex.
+\end{enumerate}
+
+% -----------------------------------------------------------------------------
+\section{Conclusion}
+% -----------------------------------------------------------------------------
+
+This work extends a SPARSER-style sparse variable-projection architecture from a chordal SE(2)
+pose-graph formulation to a chordal SE(3) formulation. The central separation is preserved:
+translations enter linearly and are eliminated through a graph-aware anchored basis and a reusable
+sparse Cholesky factorization, while rotations are optimized on $\SO(3)^n$. The reduced objective
+and its derivatives are evaluated through a matrix-free Schur operator. An SO(3) manifold layer,
+pTCG/RTR solver, and a separate regularized-Cholesky preconditioner complete the nonlinear pipeline.
+
+The implementation is validated by eight passing component tests and an end-to-end run on the
+1,661-pose, 6,275-edge parking-garage graph. In the full nonlinear experiment, regularized-Cholesky
+preconditioning reduced the total pTCG iteration count from 14,814 to 4,055 and the measured RTR
+runtime from 18.3505 s to 11.7290 s. The preconditioned run reached a gradient norm of
+$9.2143\times10^{-8}$ and reduced the projected objective by approximately 95.37\%. A separate
+fixed-rotation experiment found substantially lower factorization and repeated-solve times for the
+anchored normal-equation Cholesky path than for explicit SparseQR on this dataset, with matching
+reported least-squares costs.
+
+The result is a functioning SE(3) research prototype, not a finished solver claim. The most important
+remaining steps are to support the full information structure without scalarizing rotational
+anisotropy, conduct repeated and memory-aware experiments, and compare against external methods
+under a matched objective and initialization protocol.
+
+% -----------------------------------------------------------------------------
+\begin{thebibliography}{9}
+\bibitem{sanderson_sparser}
+N. R. Sanderson, A. Fishberg, H. Han, H. Yang, J. P. How, H. Singh, M. Everett, and A. Papalia,
+\newblock ``SPARSER: Sparse Variable Projection by Exploiting Separable Structure in Robotic
+Perception,'' arXiv:2609.24708, 2026 (v2 revised 17 November 2026).
+\newblock Available: \url{https://arxiv.org/abs/2609.24708}.
+\end{thebibliography}
+
+\end{document}

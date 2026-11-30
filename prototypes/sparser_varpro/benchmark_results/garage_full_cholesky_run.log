@@ -1,0 +1,54 @@
+
+========== FULL SE3 GARAGE EXPERIMENT ==========
+Input: data/se3/parking-garage.g2o
+Mode: regularized Cholesky preconditioned RTR
+
+--- Dataset ---
+Poses: 1661
+Edges: 6275
+Translation components: 1
+Rotational anchors: 1
+
+--- Scalarized rotational weights ---
+kappa = trace(Omega_R)/6
+Minimum: 1.33333374e+00
+Maximum: 2.00742333e+00
+Zero weights: 0
+
+--- Objective ---
+Initial input-pose cost: 1.67285692e+04
+Initial projected cost: 2.76833609e+01
+Final reduced cost: 1.28193204e+00
+Final full residual cost: 1.28193204e+00
+Final rotational cost: 3.32993408e-02
+Final translational cost: 1.24863270e+00
+
+--- RTR ---
+Converged: 1
+Status: Riemannian gradient tolerance reached
+RTR iterations: 42
+PTCG iterations: 4055
+Accepted steps: 40
+Rejected steps: 2
+Final gradient norm: 9.21434769e-08
+
+--- Numerical validation ---
+Reduced/full objective error: 0.00000000e+00
+Maximum orthogonality error: 3.93996706e-15
+Maximum determinant error: 3.44169138e-15
+
+--- Timings ---
+Loading: 2.98059540e+01 ms
+Assembly: 7.42185000e+00 ms
+Translation factorization: 7.17028400e+00 ms
+Reduced construction: 8.38148700e+00 ms
+RTR optimization: 1.17290335e+04 ms
+Total: 1.17988654e+04 ms
+
+--- Output files ---
+prototypes/sparser_varpro/benchmark_results/garage_full_cholesky_poses.csv
+prototypes/sparser_varpro/benchmark_results/garage_full_cholesky_poses.csv.weights.csv
+prototypes/sparser_varpro/benchmark_results/garage_full_cholesky_poses.csv.summary.txt
+
+Full Garage experiment completed.
+=================================================
