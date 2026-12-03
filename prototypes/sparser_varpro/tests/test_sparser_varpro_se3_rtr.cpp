@@ -25,6 +25,29 @@ Eigen::Matrix3d rotation(
         angle, axis.normalized()).toRotationMatrix();
 }
 
+void validateAllRotations(
+    const Eigen::VectorXd& packed_rotations,
+    int num_poses) {
+
+    expect(
+        packed_rotations.size() == 9 * num_poses,
+        "RTR returned incorrect rotation dimensions.");
+
+    for (int pose = 0; pose < num_poses; ++pose) {
+        Eigen::Map<const Eigen::Matrix3d> R(
+            packed_rotations.data() + 9 * pose);
+
+        expect(
+            (R.transpose() * R -
+             Eigen::Matrix3d::Identity()).norm() < 1e-9,
+            "RTR returned a non-orthogonal rotation.");
+
+        expect(
+            std::abs(R.determinant() - 1.0) < 1e-9,
+            "RTR returned an invalid rotation determinant.");
+    }
+}
+
 std::vector<Pose3State> makeGroundTruth() {
     std::vector<Pose3State> poses(4);
 
@@ -71,6 +94,88 @@ RelativePoseMeasurement3 makeRelativeMeasurement(
     return m;
 }
 
+void testRiemannianGradientAndHessianFiniteDifference() {
+    const std::vector<Pose3State> truth = makeGroundTruth();
+
+    const std::vector<RelativePoseMeasurement3> measurements = {
+        makeRelativeMeasurement(truth, 0, 1, 2.5, 4.0),
+        makeRelativeMeasurement(truth, 1, 2, 0.7, 3.2),
+        makeRelativeMeasurement(truth, 2, 3, 1.2, 0.8),
+        makeRelativeMeasurement(truth, 0, 3, 3.0, 2.0),
+        makeRelativeMeasurement(truth, 0, 2, 0.5, 1.5)
+    };
+
+    const SparserSE3GraphAssembly graph =
+        assembleSparserSE3Graph(truth, measurements);
+
+    const SparserSE3TranslationFactorization translation =
+        factorizeSparserSE3Translations(graph, measurements);
+
+    const SparserSE3ReducedProblem problem =
+        buildSparserSE3ReducedProblem(graph, translation);
+
+    std::vector<Pose3State> point = truth;
+    point[0].R = point[0].R * rotation(Eigen::Vector3d(2, 1, 3), 0.19);
+    point[1].R = point[1].R * rotation(Eigen::Vector3d(1, 2, 3), -0.31);
+    point[2].R = point[2].R * rotation(Eigen::Vector3d(3, 1, 2), 0.27);
+    point[3].R = point[3].R * rotation(Eigen::Vector3d(1, 3, 2), -0.22);
+
+    const Eigen::VectorXd R = packSparserSE3GraphRotations(point);
+
+    Eigen::VectorXd ambient_dir(R.size());
+    for (Eigen::Index i = 0; i < R.size(); ++i) {
+        ambient_dir(i) = std::sin(0.41 * static_cast<double>(i + 1)) +
+                         0.3 * std::cos(0.17 * static_cast<double>(i + 3));
+    }
+    const Eigen::VectorXd xi =
+        projectSparserSE3AmbientToTangent(R, ambient_dir).normalized();
+
+    const Eigen::VectorXd rgrad =
+        evaluateSparserSE3RiemannianGradient(problem, R);
+    const Eigen::VectorXd rhvp =
+        applySparserSE3RiemannianHessian(problem, R, xi);
+
+    const double h = 1e-6;
+    const Eigen::VectorXd R_plus = retractSparserSE3Rotations(R, h * xi);
+    const Eigen::VectorXd R_minus = retractSparserSE3Rotations(R, -h * xi);
+
+    const double f_plus =
+        evaluateSparserSE3ReducedSquaredCost(problem, R_plus);
+    const double f_minus =
+        evaluateSparserSE3ReducedSquaredCost(problem, R_minus);
+
+    const double fd_dir_deriv = (f_plus - f_minus) / (2.0 * h);
+    const double analytic_dir_deriv = rgrad.dot(xi);
+    const double grad_rel_err =
+        std::abs(analytic_dir_deriv - fd_dir_deriv) /
+        std::max(1.0, std::abs(fd_dir_deriv));
+
+    expect(
+        grad_rel_err < 1e-8,
+        "Riemannian gradient failed geodesic finite-difference check.");
+
+    const Eigen::VectorXd rgrad_plus =
+        evaluateSparserSE3RiemannianGradient(problem, R_plus);
+    const Eigen::VectorXd rgrad_minus =
+        evaluateSparserSE3RiemannianGradient(problem, R_minus);
+
+    const Eigen::VectorXd fd_rhvp =
+        projectSparserSE3AmbientToTangent(
+            R, (rgrad_plus - rgrad_minus) / (2.0 * h));
+
+    const double hess_rel_err =
+        (rhvp - fd_rhvp).norm() / std::max(1.0, fd_rhvp.norm());
+
+    expect(
+        hess_rel_err < 1e-7,
+        "Riemannian Hessian-vector product failed geodesic finite-difference check.");
+
+    std::cout
+        << "[PASS] Riemannian gradient & HVP geodesic finite difference\n"
+        << "       Grad rel err: " << grad_rel_err << '\n'
+        << "       HVP  rel err: " << hess_rel_err << '\n';
+}
+
 void testGaugeFixedRTRConvergence() {
     const std::vector<Pose3State> truth =
         makeGroundTruth();
@@ -94,7 +199,6 @@ void testGaugeFixedRTRConvergence() {
         buildSparserSE3ReducedProblem(
             graph, translation);
 
-    // Perturb all non-anchor rotations.
     std::vector<Pose3State> initial = truth;
 
     initial[1].R =
@@ -138,8 +242,6 @@ void testGaugeFixedRTRConvergence() {
         result.final_cost < initial_cost * 1e-7,
         "RTR did not sufficiently reduce the objective.");
 
-    // Run the same problem with regularized Cholesky
-    // preconditioning. All other options remain identical.
     SparserSE3RTROptions preconditioned_options = options;
 
     preconditioned_options.use_regularized_cholesky_preconditioner = true;
@@ -168,8 +270,11 @@ void testGaugeFixedRTRConvergence() {
         "Preconditioner condition-number bound exceeds target.");
 
     expect(
-        preconditioned_result.rotations.size() == X_initial.size(),
-        "Preconditioned RTR returned incorrect dimensions.");
+        preconditioned_result.preconditioner_setup_ms >= 0.0 &&
+        preconditioned_result.rtr_loop_ms >= 0.0,
+        "Preconditioner setup and RTR loop timings were not recorded.");
+
+    validateAllRotations(preconditioned_result.rotations, 4);
 
     expect(
         (preconditioned_result.rotations.segment<9>(0) -
@@ -177,7 +282,7 @@ void testGaugeFixedRTRConvergence() {
         "Preconditioned RTR changed the fixed rotation.");
 
     std::cout
-        << "\\n[Preconditioner comparison]\\n"
+        << "\n[Preconditioner comparison]\n"
         << "  Identity PTCG iterations: "
         << result.total_ptcg_iterations << '\n'
         << "  Cholesky PTCG iterations: "
@@ -196,33 +301,13 @@ void testGaugeFixedRTRConvergence() {
         result.final_cost <= initial_cost,
         "RTR increased the final objective.");
 
-    expect(
-        result.rotations.size() == X_initial.size(),
-        "RTR returned incorrect rotation dimensions.");
+    validateAllRotations(result.rotations, 4);
 
-    // The reference rotation must remain exactly fixed.
     expect(
         (result.rotations.segment<9>(0) -
          X_initial.segment<9>(0)).norm() == 0.0,
         "RTR changed the fixed reference rotation.");
 
-    // Validate every returned rotation.
-    for (int pose = 0; pose < 4; ++pose) {
-
-        Eigen::Map<const Eigen::Matrix3d> R(
-            result.rotations.data() + 9 * pose);
-
-        expect(
-            (R.transpose() * R -
-             Eigen::Matrix3d::Identity()).norm() < 1e-9,
-            "RTR returned a non-orthogonal rotation.");
-
-        expect(
-            std::abs(R.determinant() - 1.0) < 1e-9,
-            "RTR returned an invalid rotation determinant.");
-    }
-
-    // Accepted objective values must be monotonic.
     for (std::size_t i = 1;
          i < result.cost_history.size(); ++i) {
 
@@ -245,10 +330,169 @@ void testGaugeFixedRTRConvergence() {
         << "       Status:       " << result.status << '\n';
 }
 
+void testHighPerturbationNegativeCurvatureAndRejection() {
+    const double pi = std::acos(-1.0);
+
+    std::vector<Pose3State> truth(2);
+    truth[0].R = Eigen::Matrix3d::Identity();
+    truth[0].t.setZero();
+    truth[1].R = Eigen::Matrix3d::Identity();
+    truth[1].t.setZero();
+
+    const std::vector<RelativePoseMeasurement3> measurements = {
+        makeRelativeMeasurement(truth, 0, 1, 2.0, 1.0)
+    };
+
+    const auto graph =
+        assembleSparserSE3Graph(truth, measurements);
+
+    const auto translation =
+        factorizeSparserSE3Translations(graph, measurements);
+
+    const auto problem =
+        buildSparserSE3ReducedProblem(graph, translation);
+
+    std::vector<Pose3State> initial = truth;
+    initial[1].R = rotation(
+        Eigen::Vector3d::UnitZ(),
+        pi - 1e-2);
+
+    const Eigen::VectorXd X_initial =
+        packSparserSE3GraphRotations(initial);
+
+    const double initial_cost =
+        evaluateSparserSE3ReducedSquaredCost(problem, X_initial);
+
+    SparserSE3RTROptions options;
+    options.max_iterations = 100;
+    options.gradient_tolerance = 1e-9;
+    options.initial_radius = 8.0;
+    options.maximum_radius = 20.0;
+    options.minimum_radius = 1e-12;
+    options.acceptance_threshold = 0.1;
+    options.fixed_rotation_poses = {0};
+
+    const SparserSE3RTRResult result =
+        optimizeSparserSE3RotationsRTR(
+            problem, X_initial, options);
+
+    expect(
+        result.negative_curvature_steps >= 1,
+        "High-perturbation RTR test did not exercise pTCG negative curvature.");
+
+    expect(
+        result.rejected_steps >= 1,
+        "High-perturbation RTR test did not exercise trust-region step rejection.");
+
+    expect(
+        result.radius_history.size() >= 2 &&
+        result.radius_history[1] < options.initial_radius,
+        "Trust-region radius did not shrink after rejected step.");
+
+    expect(
+        result.converged && result.final_cost < 1e-12,
+        "RTR failed to recover and converge after negative-curvature saddle.");
+
+    validateAllRotations(result.rotations, 2);
+
+    std::cout
+        << "[PASS] High-perturbation negative curvature & TR rejection\n"
+        << "       Initial cost:     " << initial_cost << '\n'
+        << "       Final cost:       " << result.final_cost << '\n'
+        << "       Neg-curv steps:   " << result.negative_curvature_steps << '\n'
+        << "       Rejected steps:   " << result.rejected_steps << '\n'
+        << "       Accepted steps:   " << result.accepted_steps << '\n';
+}
+
+void testDisconnectedComponentGaugeRTR() {
+    std::vector<Pose3State> truth(6);
+
+    truth[0].R = rotation(Eigen::Vector3d::UnitZ(), 0.15);
+    truth[0].t << 0.0, 0.0, 0.0;
+
+    truth[1].R = rotation(Eigen::Vector3d::UnitX(), -0.25);
+    truth[1].t << 1.0, 0.2, -0.1;
+
+    truth[2].R = rotation(Eigen::Vector3d::UnitY(), 0.40);
+    truth[2].t << 2.1, -0.3, 0.4;
+
+    truth[3].R = rotation(Eigen::Vector3d(1, 1, 0), -0.30);
+    truth[3].t << 10.0, -5.0, 2.0;
+
+    truth[4].R = rotation(Eigen::Vector3d(0, 1, 2), 0.50);
+    truth[4].t << 11.2, -4.5, 2.3;
+
+    truth[5].R = rotation(Eigen::Vector3d(2, 0, 1), -0.18);
+    truth[5].t << 12.0, -5.4, 1.7;
+
+    const std::vector<RelativePoseMeasurement3> measurements = {
+        makeRelativeMeasurement(truth, 0, 1, 2.0, 3.0),
+        makeRelativeMeasurement(truth, 1, 2, 1.5, 2.5),
+        makeRelativeMeasurement(truth, 0, 2, 1.0, 1.5),
+        makeRelativeMeasurement(truth, 3, 4, 2.2, 2.8),
+        makeRelativeMeasurement(truth, 4, 5, 1.3, 3.1),
+        makeRelativeMeasurement(truth, 3, 5, 0.9, 1.8)
+    };
+
+    const auto graph =
+        assembleSparserSE3Graph(truth, measurements);
+
+    const auto translation =
+        factorizeSparserSE3Translations(graph, measurements);
+
+    const auto problem =
+        buildSparserSE3ReducedProblem(graph, translation);
+
+    std::vector<Pose3State> initial = truth;
+    initial[1].R = initial[1].R * rotation(Eigen::Vector3d(1, 2, 3), 0.12);
+    initial[2].R = initial[2].R * rotation(Eigen::Vector3d(3, 1, 2), -0.15);
+    initial[4].R = initial[4].R * rotation(Eigen::Vector3d(2, 3, 1), -0.18);
+    initial[5].R = initial[5].R * rotation(Eigen::Vector3d(1, 1, 2), 0.14);
+
+    const Eigen::VectorXd X_initial =
+        packSparserSE3GraphRotations(initial);
+
+    const double initial_cost =
+        evaluateSparserSE3ReducedSquaredCost(problem, X_initial);
+
+    SparserSE3RTROptions options;
+    options.max_iterations = 120;
+    options.gradient_tolerance = 1e-9;
+    options.initial_radius = 0.25;
+    options.fixed_rotation_poses = {0, 3};
+    options.use_regularized_cholesky_preconditioner = true;
+
+    const SparserSE3RTRResult result =
+        optimizeSparserSE3RotationsRTR(
+            problem, X_initial, options);
+
+    expect(
+        result.converged && result.final_cost < initial_cost * 1e-7,
+        "Disconnected-component RTR failed to converge.");
+
+    expect(
+        (result.rotations.segment<9>(0) -
+         X_initial.segment<9>(0)).norm() == 0.0,
+        "Disconnected-component RTR modified component 0 anchor (pose 0).");
+
+    expect(
+        (result.rotations.segment<9>(9 * 3) -
+         X_initial.segment<9>(9 * 3)).norm() == 0.0,
+        "Disconnected-component RTR modified component 1 anchor (pose 3).");
+
+    validateAllRotations(result.rotations, 6);
+
+    std::cout
+        << "[PASS] Disconnected-component rotational gauge RTR\n"
+        << "       Initial cost: " << initial_cost << '\n'
+        << "       Final cost:   " << result.final_cost << '\n'
+        << "       Iterations:   " << result.iterations << '\n';
+}
+
 void testInvalidGaugeAnchorRejected() {
     const auto truth = makeGroundTruth();
 
-    const auto measurements = {
+    const std::vector<RelativePoseMeasurement3> measurements = {
         makeRelativeMeasurement(truth, 0, 1, 1.0, 1.0),
         makeRelativeMeasurement(truth, 1, 2, 1.0, 1.0),
         makeRelativeMeasurement(truth, 2, 3, 1.0, 1.0)
@@ -266,20 +510,26 @@ void testInvalidGaugeAnchorRejected() {
     const Eigen::VectorXd initial =
         packSparserSE3GraphRotations(truth);
 
-    SparserSE3RTROptions options;
-    options.fixed_rotation_poses = {0, 0};
+    const std::vector<std::vector<int>> invalid_anchors = {
+        {0, 0},
+        {-1},
+        {4}
+    };
 
-    bool rejected = false;
+    for (const auto& anchors : invalid_anchors) {
+        SparserSE3RTROptions options;
+        options.fixed_rotation_poses = anchors;
 
-    try {
-        (void)optimizeSparserSE3RotationsRTR(
-            problem, initial, options);
+        bool rejected = false;
+        try {
+            (void)optimizeSparserSE3RotationsRTR(
+                problem, initial, options);
+        } catch (const std::logic_error&) {
+            rejected = true;
+        }
 
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+        expect(rejected, "Invalid rotational gauge anchor was accepted.");
     }
-
-    expect(rejected, "Duplicate rotational gauge anchor was accepted.");
 
     std::cout << "[PASS] Invalid rotational gauge validation\n";
 }
@@ -288,7 +538,10 @@ void testInvalidGaugeAnchorRejected() {
 
 int main() {
     try {
+        testRiemannianGradientAndHessianFiniteDifference();
         testGaugeFixedRTRConvergence();
+        testHighPerturbationNegativeCurvatureAndRejection();
+        testDisconnectedComponentGaugeRTR();
         testInvalidGaugeAnchorRejected();
 
         std::cout

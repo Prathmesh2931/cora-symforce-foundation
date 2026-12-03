@@ -2,6 +2,7 @@
 #include "cora_symforce/sparser_varpro_se3_preconditioner.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -133,21 +134,27 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             "preconditioner or a custom callback.");
     }
 
+    SparserSE3RTRResult result;
+    result.rotations = initial_rotations;
+
     // Factor once and reuse throughout the RTR iterations.
     SparserSE3RegularizedCholeskyPreconditioner regularized_preconditioner;
 
     if (options.use_regularized_cholesky_preconditioner) {
+        const auto precond_start = std::chrono::steady_clock::now();
+
         regularized_preconditioner =
             buildSparserSE3RegularizedCholeskyPreconditioner(
                 problem,
                 options.preconditioner_max_condition_number);
-    }
 
-    // This also validates SO(3) membership.
-    SparserSE3RTRResult result;
-    result.rotations = initial_rotations;
+        const auto precond_stop = std::chrono::steady_clock::now();
 
-    if (options.use_regularized_cholesky_preconditioner) {
+        result.preconditioner_setup_ms =
+            std::chrono::duration<double, std::milli>(
+                precond_stop - precond_start)
+                .count();
+
         result.preconditioner_regularization =
             regularized_preconditioner.regularization;
 
@@ -183,6 +190,8 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
     result.final_cost = cost;
     result.final_radius = radius;
     result.cost_history.push_back(cost);
+
+    const auto rtr_loop_start = std::chrono::steady_clock::now();
 
     for (int iteration = 0;
          iteration < options.max_iterations;
@@ -285,6 +294,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
         result.total_ptcg_iterations +=
             subproblem.iterations;
+
+        if (subproblem.negative_curvature) {
+            ++result.negative_curvature_steps;
+        }
 
         Eigen::VectorXd step = subproblem.step;
 
@@ -395,6 +408,13 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             break;
         }
     }
+
+    const auto rtr_loop_stop = std::chrono::steady_clock::now();
+
+    result.rtr_loop_ms =
+        std::chrono::duration<double, std::milli>(
+            rtr_loop_stop - rtr_loop_start)
+            .count();
 
     // Recompute diagnostics at the final accepted iterate.
     gradient =

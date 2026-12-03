@@ -1,0 +1,47 @@
+FULL SE3 PARKING GARAGE EXPERIMENT
+
+Dataset: data/se3/parking-garage.g2o
+Poses: 1661
+Edges: 6275
+Translation components: 1
+Rotational gauge anchors: 0 
+
+ROTATIONAL WEIGHTING
+Residual: sqrt(kappa) * vec(Rj - Ri * Rmeasurement)
+Scalarization: kappa = trace(Omega_R) / 6
+Exact original anisotropic rotational objective: NO
+Minimum kappa: 1.3333337434000001
+Maximum kappa: 2.0074233333333331
+Zero rotational weights: 0
+Minimum rotational information eigenvalue: 1.4973762139813126e-09
+Maximum rotational information eigenvalue: 4.4127487275112109
+
+OPTIMIZATION
+Mode: identity
+Converged: 0
+Status: Maximum RTR iterations reached
+RTR iterations: 100
+PTCG iterations: 14814
+Accepted steps: 100
+Rejected steps: 0
+Negative-curvature steps: 0
+Initial input-pose cost: 16728.569239874319
+Initial translation-projected cost: 27.683360936360266
+Final reduced cost: 1.2819581425340194
+Final full residual cost: 1.2819581425340194
+Final rotational cost: 0.033264058061332376
+Final translational cost: 1.2486940844726808
+Final Riemannian gradient norm: 0.00064270546992465543
+Reduced/full cost relative error: 0
+Maximum rotation orthogonality error: 7.1584366390354537e-15
+Maximum determinant error: 5.9952043329758453e-15
+
+TIMINGS (ms)
+Dataset loading: 29.483844000000001
+Graph assembly: 7.4675969999999996
+Translation factorization: 7.164517
+Reduced problem construction: 8.6794080000000005
+Preconditioner setup: 0
+RTR loop: 17500.291832999999
+RTR optimization (total): 17502.802949000001
+Total: 17572.952942

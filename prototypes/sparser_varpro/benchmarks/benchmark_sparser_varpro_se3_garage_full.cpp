@@ -560,6 +560,26 @@ int main(int argc, char** argv) {
         const double total_ms =
             milliseconds(total_start, Clock::now());
 
+        const double post_and_misc_ms = std::max(
+            0.0,
+            total_ms - (load_ms + assembly_ms + translation_ms +
+                        reduced_ms + optimization_ms));
+
+        double peak_rss_mb = 0.0;
+        {
+            std::ifstream status_in("/proc/self/status");
+            std::string key;
+            while (status_in >> key) {
+                if (key == "VmHWM:") {
+                    double kb = 0.0;
+                    if (status_in >> kb) {
+                        peak_rss_mb = kb / 1024.0;
+                    }
+                    break;
+                }
+            }
+        }
+
         // --------------------------------------------------------
         // 12. Save summary.
         // --------------------------------------------------------
@@ -612,6 +632,7 @@ int main(int argc, char** argv) {
             << "PTCG iterations: " << result.total_ptcg_iterations << '\n'
             << "Accepted steps: " << result.accepted_steps << '\n'
             << "Rejected steps: " << result.rejected_steps << '\n'
+            << "Negative-curvature steps: " << result.negative_curvature_steps << '\n'
             << "Initial input-pose cost: " << initial_input_cost << '\n'
             << "Initial translation-projected cost: "
             << initial_projected_cost << '\n'
@@ -633,8 +654,12 @@ int main(int argc, char** argv) {
             << "Graph assembly: " << assembly_ms << '\n'
             << "Translation factorization: " << translation_ms << '\n'
             << "Reduced problem construction: " << reduced_ms << '\n'
-            << "RTR optimization: " << optimization_ms << '\n'
-            << "Total: " << total_ms << '\n';
+            << "Preconditioner setup: " << result.preconditioner_setup_ms << '\n'
+            << "RTR loop: " << result.rtr_loop_ms << '\n'
+            << "RTR optimization (total): " << optimization_ms << '\n'
+            << "Recovery, validation & I/O: " << post_and_misc_ms << '\n'
+            << "Total: " << total_ms << '\n'
+            << "Peak RSS (MB): " << peak_rss_mb << '\n';
 
         if (use_preconditioner) {
             summary
@@ -688,6 +713,7 @@ int main(int argc, char** argv) {
             << "PTCG iterations: " << result.total_ptcg_iterations << '\n'
             << "Accepted steps: " << result.accepted_steps << '\n'
             << "Rejected steps: " << result.rejected_steps << '\n'
+            << "Negative-curvature steps: " << result.negative_curvature_steps << '\n'
             << "Final gradient norm: "
             << result.gradient_norm << '\n'
 
@@ -704,8 +730,12 @@ int main(int argc, char** argv) {
             << "Assembly: " << assembly_ms << " ms\n"
             << "Translation factorization: " << translation_ms << " ms\n"
             << "Reduced construction: " << reduced_ms << " ms\n"
-            << "RTR optimization: " << optimization_ms << " ms\n"
+            << "Preconditioner setup: " << result.preconditioner_setup_ms << " ms\n"
+            << "RTR loop: " << result.rtr_loop_ms << " ms\n"
+            << "RTR optimization (total): " << optimization_ms << " ms\n"
+            << "Recovery, validation & I/O: " << post_and_misc_ms << " ms\n"
             << "Total: " << total_ms << " ms\n"
+            << "Peak RSS: " << peak_rss_mb << " MB\n"
 
             << "\n--- Output files ---\n"
             << output_path << '\n'

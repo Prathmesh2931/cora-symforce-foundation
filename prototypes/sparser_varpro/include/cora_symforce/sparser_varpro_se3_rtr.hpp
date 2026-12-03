@@ -67,12 +67,15 @@ struct SparserSE3RTRResult {
 
     double preconditioner_regularization = 0.0;
     double preconditioner_condition_number_upper_bound = 0.0;
+    double preconditioner_setup_ms = 0.0;
+    double rtr_loop_ms = 0.0;
     double final_radius = 0.0;
 
     int iterations = 0;
     int total_ptcg_iterations = 0;
     int accepted_steps = 0;
     int rejected_steps = 0;
+    int negative_curvature_steps = 0;
 
     bool converged = false;
     std::string status;
