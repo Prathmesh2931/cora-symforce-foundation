@@ -1,6 +1,7 @@
 #include "cora_symforce/sparser_varpro_se3_reduced.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -9,11 +10,28 @@
 
 namespace cora_symforce {
 namespace {
+thread_local SparserSE3ProfileStats* g_active_profile_stats = nullptr;
+}  // namespace
+
+void setActiveSparserSE3ProfileStats(SparserSE3ProfileStats* stats) {
+    g_active_profile_stats = stats;
+}
+
+SparserSE3ProfileStats* getActiveSparserSE3ProfileStats() {
+    return g_active_profile_stats;
+}
+
+namespace {
 
 void validateReducedProblem(
     const SparserSE3ReducedProblem& problem) {
 
     const auto& translation = problem.translation;
+
+    const Eigen::Index nfree =
+        translation.num_free_translation_poses;
+
+    const Eigen::Index translation_dimension = 3 * nfree;
 
     if (problem.Ac.rows() != problem.num_residual_rows ||
         problem.Ac.cols() != problem.num_rotation_variables) {
@@ -28,16 +46,28 @@ void validateReducedProblem(
     }
 
     if (problem.B.rows() != problem.num_rotation_variables ||
-        problem.B.cols() != translation.C.cols()) {
+        problem.B.cols() != translation_dimension) {
         throw std::invalid_argument(
             "SE3 reduced problem: inconsistent B dimensions.");
     }
 
     if (translation.C.rows() != problem.num_residual_rows ||
-        translation.G.rows() != translation.C.cols() ||
-        translation.G.cols() != translation.C.cols()) {
+        translation.C.cols() != translation_dimension ||
+        translation.D.rows() != translation.num_edges ||
+        translation.D.cols() != nfree ||
+        translation.G_scalar.rows() != nfree ||
+        translation.G_scalar.cols() != nfree) {
         throw std::invalid_argument(
             "SE3 reduced problem: inconsistent translation dimensions.");
+    }
+
+    if (nfree > 0 &&
+        (!translation.cholesky_computed ||
+         translation.L_scalar.rows() != nfree ||
+         translation.L_scalar.cols() != nfree ||
+         translation.permutationP.size() != nfree)) {
+        throw std::invalid_argument(
+            "SE3 reduced problem: missing scalar Cholesky factors.");
     }
 }
 
@@ -75,27 +105,34 @@ SparserSE3ReducedProblem buildSparserSE3ReducedProblem(
     const int expected_rows = 12 * assembly.num_edges;
     const int expected_rotation_columns = 9 * assembly.num_poses;
 
+    const int nfree =
+        translation.num_free_translation_poses;
+
     if (assembly.Ac.rows() != expected_rows ||
         assembly.Ac.cols() != expected_rotation_columns ||
         translation.C.rows() != expected_rows ||
-        translation.G.rows() != translation.C.cols() ||
-        translation.G.cols() != translation.C.cols()) {
+        translation.C.cols() != 3 * nfree ||
+        translation.D.rows() != assembly.num_edges ||
+        translation.D.cols() != nfree ||
+        translation.G_scalar.rows() != nfree ||
+        translation.G_scalar.cols() != nfree) {
         throw std::invalid_argument(
             "SE3 reduced problem: invalid input matrix dimensions.");
     }
 
-    if (!std::isfinite(translation.factorization_relative_error)) {
+    if (!std::isfinite(translation.factorization_relative_error) ||
+        !std::isfinite(translation.kronecker_structure_relative_error)) {
         throw std::invalid_argument(
             "SE3 reduced problem: invalid translation factorization error.");
     }
 
-    if (translation.G.rows() > 0 &&
+    if (nfree > 0 &&
         (!translation.cholesky_computed ||
-         translation.L.rows() != translation.G.rows() ||
-         translation.L.cols() != translation.G.cols() ||
-         translation.permutationP.size() != translation.G.rows())) {
+         translation.L_scalar.rows() != nfree ||
+         translation.L_scalar.cols() != nfree ||
+         translation.permutationP.size() != nfree)) {
         throw std::invalid_argument(
-            "SE3 reduced problem: missing or inconsistent Cholesky factors.");
+            "SE3 reduced problem: missing or inconsistent scalar Cholesky factors.");
     }
 
     SparserSE3ReducedProblem problem;
@@ -116,6 +153,73 @@ SparserSE3ReducedProblem buildSparserSE3ReducedProblem(
     problem.B = problem.Ac.transpose() * problem.translation.C;
     problem.B.makeCompressed();
 
+    // Extract single-axis row-grouped matrices Qc_bar (3N x 3N)
+    // and B_bar (3N x nfree) and verify exact Kronecker symmetry.
+    const int n = translation.num_poses;
+    const int n3 = 3 * n;
+    using Triplet = Eigen::Triplet<double, int>;
+
+    problem.Qc_bar.resize(n3, n3);
+    std::vector<Triplet> qc_bar_triplets;
+    qc_bar_triplets.reserve(static_cast<std::size_t>(problem.Qc.nonZeros() / 3 + 1));
+
+    double max_qc_diff = 0.0;
+    double max_qc_val = 0.0;
+    for (int col_bar = 0; col_bar < n3; ++col_bar) {
+        const int col0 = 3 * col_bar;
+        for (SparserSE3SparseMatrix::InnerIterator it(problem.Qc, col0); it; ++it) {
+            const int row_full = it.row();
+            max_qc_val = std::max(max_qc_val, std::abs(it.value()));
+            if (row_full % 3 != 0) {
+                max_qc_diff = std::max(max_qc_diff, std::abs(it.value()));
+                continue;
+            }
+            const int row_bar = row_full / 3;
+            const double v0 = it.value();
+            const double v1 = problem.Qc.coeff(row_full + 1, col0 + 1);
+            const double v2 = problem.Qc.coeff(row_full + 2, col0 + 2);
+            max_qc_diff = std::max(max_qc_diff, std::max(std::abs(v1 - v0), std::abs(v2 - v0)));
+            qc_bar_triplets.emplace_back(row_bar, col_bar, v0);
+        }
+    }
+    problem.Qc_bar.setFromTriplets(qc_bar_triplets.begin(), qc_bar_triplets.end());
+    problem.Qc_bar.makeCompressed();
+
+    problem.B_bar.resize(n3, nfree);
+    std::vector<Triplet> b_bar_triplets;
+    b_bar_triplets.reserve(static_cast<std::size_t>(problem.B.nonZeros() / 3 + 1));
+
+    double max_b_diff = 0.0;
+    double max_b_val = 0.0;
+    for (int p = 0; p < nfree; ++p) {
+        const int col0 = 3 * p;
+        for (SparserSE3SparseMatrix::InnerIterator it(problem.B, col0); it; ++it) {
+            const int row_full = it.row();
+            max_b_val = std::max(max_b_val, std::abs(it.value()));
+            if (row_full % 3 != 0) {
+                max_b_diff = std::max(max_b_diff, std::abs(it.value()));
+                continue;
+            }
+            const int row_bar = row_full / 3;
+            const double v0 = it.value();
+            const double v1 = problem.B.coeff(row_full + 1, col0 + 1);
+            const double v2 = problem.B.coeff(row_full + 2, col0 + 2);
+            max_b_diff = std::max(max_b_diff, std::max(std::abs(v1 - v0), std::abs(v2 - v0)));
+            b_bar_triplets.emplace_back(row_bar, p, v0);
+        }
+    }
+    problem.B_bar.setFromTriplets(b_bar_triplets.begin(), b_bar_triplets.end());
+    problem.B_bar.makeCompressed();
+
+    const double qc_rel_err = max_qc_diff / std::max(1.0, max_qc_val);
+    const double b_rel_err = max_b_diff / std::max(1.0, max_b_val);
+    problem.row_grouped_operator_relative_error = std::max(qc_rel_err, b_rel_err);
+
+    if (problem.row_grouped_operator_relative_error > 1e-11) {
+        throw std::invalid_argument(
+            "SE3 reduced problem: operator violates scalar-weight Kronecker symmetry.");
+    }
+
     validateReducedProblem(problem);
 
     return problem;
@@ -125,13 +229,18 @@ Eigen::VectorXd solveSparserSE3TranslationMetric(
     const SparserSE3TranslationFactorization& translation,
     const Eigen::VectorXd& rhs) {
 
-    const Eigen::Index dimension = translation.G.rows();
+    const Eigen::Index nfree =
+        translation.num_free_translation_poses;
 
-    if (translation.G.cols() != dimension ||
-        translation.L.rows() != dimension ||
-        translation.L.cols() != dimension) {
+    const Eigen::Index dimension = 3 * nfree;
+
+    if (translation.D.cols() != nfree ||
+        translation.G_scalar.rows() != nfree ||
+        translation.G_scalar.cols() != nfree ||
+        translation.L_scalar.rows() != nfree ||
+        translation.L_scalar.cols() != nfree) {
         throw std::invalid_argument(
-            "SE3 translation solve: inconsistent factor dimensions.");
+            "SE3 translation solve: inconsistent scalar factor dimensions.");
     }
 
     if (rhs.size() != dimension) {
@@ -144,36 +253,54 @@ Eigen::VectorXd solveSparserSE3TranslationMetric(
             "SE3 translation solve: non-finite right-hand side.");
     }
 
-    if (dimension == 0) {
+    if (nfree == 0) {
         return Eigen::VectorXd(0);
     }
 
     if (!translation.cholesky_computed ||
-        translation.permutationP.size() != dimension) {
+        translation.permutationP.size() != nfree) {
         throw std::logic_error(
-            "SE3 translation solve: Cholesky factors are unavailable.");
+            "SE3 translation solve: scalar Cholesky factors unavailable.");
     }
 
-    // P G P^T = L L^T
+    // Convert pose-major RHS:
     //
-    // Solve:
-    // L u = P rhs
-    // L^T y = u
-    // x = P^T y
+    //   [bx0, by0, bz0, bx1, by1, bz1, ...]
+    //
+    // into an nfree x 3 matrix with one coordinate per column.
 
-    const Eigen::VectorXd permuted_rhs =
-        translation.permutationP * rhs;
+    Eigen::MatrixXd rhs_matrix(nfree, 3);
 
-    const Eigen::VectorXd forward =
-        translation.L.triangularView<Eigen::Lower>().solve(
-            permuted_rhs);
+    for (Eigen::Index pose = 0; pose < nfree; ++pose) {
+        rhs_matrix.row(pose) =
+            rhs.segment<3>(3 * pose).transpose();
+    }
 
-    const Eigen::VectorXd backward =
-        translation.L.transpose()
-            .triangularView<Eigen::Upper>().solve(forward);
+    // P G_scalar P^T = L_scalar L_scalar^T.
+    // All three coordinate systems share this factorization.
 
-    const Eigen::VectorXd solution =
+    const Eigen::MatrixXd permuted_rhs =
+        translation.permutationP * rhs_matrix;
+
+    const Eigen::MatrixXd forward =
+        translation.L_scalar
+            .triangularView<Eigen::Lower>()
+            .solve(permuted_rhs);
+
+    const Eigen::MatrixXd backward =
+        translation.L_scalar.transpose()
+            .triangularView<Eigen::Upper>()
+            .solve(forward);
+
+    const Eigen::MatrixXd solution_matrix =
         translation.permutationP.transpose() * backward;
+
+    Eigen::VectorXd solution(dimension);
+
+    for (Eigen::Index pose = 0; pose < nfree; ++pose) {
+        solution.segment<3>(3 * pose) =
+            solution_matrix.row(pose).transpose();
+    }
 
     if (!solution.allFinite()) {
         throw std::runtime_error(
@@ -183,26 +310,128 @@ Eigen::VectorXd solveSparserSE3TranslationMetric(
     return solution;
 }
 
+
 Eigen::VectorXd applySparserSE3ReducedNormalOperator(
     const SparserSE3ReducedProblem& problem,
     const Eigen::VectorXd& v) {
 
     validateReducedProblem(problem);
-    validateRotationVector(problem, v, "reduced operator");
+    validateRotationVector(problem, v, "reduced normal operator");
 
-    // First term: Qc v.
+    auto* prof = getActiveSparserSE3ProfileStats();
+    if (!prof) {
+        // Qs v = Qc v - B G_scalar^{-1} B^T v.
+        const Eigen::VectorXd qcv = problem.Qc * v;
+        const Eigen::VectorXd rhs = problem.B.transpose() * v;
+        const Eigen::VectorXd z =
+            solveSparserSE3TranslationMetric(problem.translation, rhs);
+        return qcv - problem.B * z;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
     const Eigen::VectorXd qcv = problem.Qc * v;
-
-    // Translation coupling: B^T v.
+    const auto t1 = Clock::now();
     const Eigen::VectorXd rhs = problem.B.transpose() * v;
-
-    // Eliminate translation variables through sparse solves.
+    const auto t2 = Clock::now();
     const Eigen::VectorXd z =
-        solveSparserSE3TranslationMetric(
-            problem.translation, rhs);
+        solveSparserSE3TranslationMetric(problem.translation, rhs);
+    const auto t3 = Clock::now();
+    Eigen::VectorXd out = qcv - problem.B * z;
+    const auto t4 = Clock::now();
 
-    // Final product: Qc v - B z.
-    return qcv - problem.B * z;
+    ++prof->qcv_calls;
+    prof->qcv_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    ++prof->btv_calls;
+    prof->btv_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
+    ++prof->trans_solve_calls;
+    prof->trans_solve_us += std::chrono::duration<double, std::micro>(t3 - t2).count();
+    ++prof->bz_calls;
+    prof->bz_us += std::chrono::duration<double, std::micro>(t4 - t3).count();
+    return out;
+}
+
+Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGrouped(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v) {
+
+    validateReducedProblem(problem);
+    validateRotationVector(problem, v, "row-grouped reduced normal operator");
+
+    const auto& translation = problem.translation;
+    const Eigen::Index n = translation.num_poses;
+    const Eigen::Index n3 = 3 * n;
+    const Eigen::Index nfree = translation.num_free_translation_poses;
+
+    if (problem.Qc_bar.rows() != n3 || problem.Qc_bar.cols() != n3 ||
+        problem.B_bar.rows() != n3 || problem.B_bar.cols() != nfree) {
+        throw std::invalid_argument(
+            "SE3 reduced problem: inconsistent row-grouped operator dimensions.");
+    }
+
+    // Reshape v (9N) -> V_bar (3N x 3) where row (3*i + c) holds [R_i(0,c), R_i(1,c), R_i(2,c)].
+    Eigen::Map<const Eigen::Matrix<double, 3, Eigen::Dynamic>> v_cols(v.data(), 3, n3);
+    const Eigen::Matrix<double, Eigen::Dynamic, 3> V_bar = v_cols.transpose();
+
+    auto* prof = getActiveSparserSE3ProfileStats();
+    using Clock = std::chrono::steady_clock;
+
+    if (!prof) {
+        Eigen::Matrix<double, Eigen::Dynamic, 3> qcv_bar = problem.Qc_bar * V_bar;
+        if (nfree > 0) {
+            const Eigen::Matrix<double, Eigen::Dynamic, 3> rhs_bar =
+                problem.B_bar.transpose() * V_bar;
+
+            Eigen::Matrix<double, Eigen::Dynamic, 3> work =
+                translation.permutationP * rhs_bar;
+            translation.L_scalar.triangularView<Eigen::Lower>().solveInPlace(work);
+            translation.L_scalar.transpose().triangularView<Eigen::Upper>().solveInPlace(work);
+            const Eigen::Matrix<double, Eigen::Dynamic, 3> z_bar =
+                translation.permutationP.transpose() * work;
+
+            qcv_bar.noalias() -= problem.B_bar * z_bar;
+        }
+        Eigen::VectorXd out(9 * n);
+        Eigen::Map<Eigen::Matrix<double, 3, Eigen::Dynamic>>(out.data(), 3, n3) =
+            qcv_bar.transpose();
+        return out;
+    }
+
+    const auto t0 = Clock::now();
+    Eigen::Matrix<double, Eigen::Dynamic, 3> qcv_bar = problem.Qc_bar * V_bar;
+    const auto t1 = Clock::now();
+
+    ++prof->qcv_calls;
+    prof->qcv_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+    if (nfree > 0) {
+        const Eigen::Matrix<double, Eigen::Dynamic, 3> rhs_bar =
+            problem.B_bar.transpose() * V_bar;
+        const auto t2 = Clock::now();
+
+        Eigen::Matrix<double, Eigen::Dynamic, 3> work =
+            translation.permutationP * rhs_bar;
+        translation.L_scalar.triangularView<Eigen::Lower>().solveInPlace(work);
+        translation.L_scalar.transpose().triangularView<Eigen::Upper>().solveInPlace(work);
+        const Eigen::Matrix<double, Eigen::Dynamic, 3> z_bar =
+            translation.permutationP.transpose() * work;
+        const auto t3 = Clock::now();
+
+        qcv_bar.noalias() -= problem.B_bar * z_bar;
+        const auto t4 = Clock::now();
+
+        ++prof->btv_calls;
+        prof->btv_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
+        ++prof->trans_solve_calls;
+        prof->trans_solve_us += std::chrono::duration<double, std::micro>(t3 - t2).count();
+        ++prof->bz_calls;
+        prof->bz_us += std::chrono::duration<double, std::micro>(t4 - t3).count();
+    }
+
+    Eigen::VectorXd out(9 * n);
+    Eigen::Map<Eigen::Matrix<double, 3, Eigen::Dynamic>>(out.data(), 3, n3) =
+        qcv_bar.transpose();
+    return out;
 }
 
 double evaluateSparserSE3ReducedSquaredCost(
@@ -251,6 +480,16 @@ Eigen::VectorXd applySparserSE3ReducedHessian(
 
     return 2.0 *
         applySparserSE3ReducedNormalOperator(problem, v);
+}
+
+Eigen::VectorXd applySparserSE3ReducedHessianRowGrouped(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v) {
+
+    validateRotationVector(problem, v, "row-grouped reduced Hessian");
+
+    return 2.0 *
+        applySparserSE3ReducedNormalOperatorRowGrouped(problem, v);
 }
 
 Eigen::VectorXd recoverSparserSE3AnchorFixedTranslations(

@@ -282,6 +282,47 @@ void testInvalidInputs(
     std::cout << "[PASS] Invalid-input validation\n";
 }
 
+void testRowGroupedPreconditionerParity(
+    const cora_symforce::SparserSE3ReducedProblem& problem,
+    const cora_symforce::SparserSE3RegularizedCholeskyPreconditioner& precond_v11) {
+
+    const auto precond_v12 =
+        cora_symforce::buildSparserSE3RowGroupedCholeskyPreconditioner(problem, 1e6);
+
+    expect(
+        precond_v12.num_poses == problem.translation.num_poses &&
+        precond_v12.constrained_row_dimension == 3 * problem.translation.num_poses &&
+        precond_v12.full_row_dimension == 4 * problem.translation.num_poses,
+        "Row-grouped preconditioner dimensions are incorrect.");
+
+    expect(
+        std::abs(precond_v12.regularization - precond_v11.regularization) <=
+            1e-14 * std::max(1.0, precond_v11.regularization),
+        "Row-grouped preconditioner regularization disagrees with V1.1.");
+
+    cora_symforce::SparserSE3RowGroupedPreconditionerWorkspace ws_v12;
+    ws_v12.resize(precond_v12.full_row_dimension);
+
+    for (int trial = 0; trial < 5; ++trial) {
+        Eigen::VectorXd rhs(precond_v11.constrained_dimension);
+        for (Eigen::Index i = 0; i < rhs.size(); ++i) {
+            rhs(i) = std::sin(0.31 * static_cast<double>(i + 1) + 0.5 * trial);
+        }
+
+        const Eigen::VectorXd out_v11 = precond_v11.apply(rhs);
+        const Eigen::VectorXd out_v12 = precond_v12.apply(rhs, ws_v12);
+
+        const double rel_err =
+            (out_v12 - out_v11).norm() / std::max(1.0, out_v11.norm());
+
+        expect(
+            rel_err < 1e-14,
+            "Row-grouped preconditioner parity error exceeds 1e-14.");
+    }
+
+    std::cout << "[PASS] Row-grouped 4N preconditioner V1.1 vs V1.2 parity (< 1e-14)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -302,6 +343,9 @@ int main() {
             preconditioner);
 
         testInvalidInputs(
+            fixture.problem, preconditioner);
+
+        testRowGroupedPreconditionerParity(
             fixture.problem, preconditioner);
 
         std::cout

@@ -139,27 +139,57 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
     // Factor once and reuse throughout the RTR iterations.
     SparserSE3RegularizedCholeskyPreconditioner regularized_preconditioner;
+    SparserSE3PreconditionerWorkspace preconditioner_workspace;
+
+    SparserSE3RowGroupedCholeskyPreconditioner row_grouped_preconditioner;
+    SparserSE3RowGroupedPreconditionerWorkspace row_grouped_workspace;
 
     if (options.use_regularized_cholesky_preconditioner) {
         const auto precond_start = std::chrono::steady_clock::now();
 
-        regularized_preconditioner =
-            buildSparserSE3RegularizedCholeskyPreconditioner(
-                problem,
-                options.preconditioner_max_condition_number);
+        if (options.use_row_grouped_preconditioner) {
+            row_grouped_preconditioner =
+                buildSparserSE3RowGroupedCholeskyPreconditioner(
+                    problem,
+                    options.preconditioner_max_condition_number);
 
-        const auto precond_stop = std::chrono::steady_clock::now();
+            row_grouped_workspace.resize(
+                row_grouped_preconditioner.full_row_dimension);
 
-        result.preconditioner_setup_ms =
-            std::chrono::duration<double, std::milli>(
-                precond_stop - precond_start)
-                .count();
+            const auto precond_stop = std::chrono::steady_clock::now();
 
-        result.preconditioner_regularization =
-            regularized_preconditioner.regularization;
+            result.preconditioner_setup_ms =
+                std::chrono::duration<double, std::milli>(
+                    precond_stop - precond_start)
+                    .count();
 
-        result.preconditioner_condition_number_upper_bound =
-            regularized_preconditioner.condition_number_upper_bound;
+            result.preconditioner_regularization =
+                row_grouped_preconditioner.regularization;
+
+            result.preconditioner_condition_number_upper_bound =
+                row_grouped_preconditioner.condition_number_upper_bound;
+        } else {
+            regularized_preconditioner =
+                buildSparserSE3RegularizedCholeskyPreconditioner(
+                    problem,
+                    options.preconditioner_max_condition_number);
+
+            preconditioner_workspace.resize(
+                regularized_preconditioner.full_dimension);
+
+            const auto precond_stop = std::chrono::steady_clock::now();
+
+            result.preconditioner_setup_ms =
+                std::chrono::duration<double, std::milli>(
+                    precond_stop - precond_start)
+                    .count();
+
+            result.preconditioner_regularization =
+                regularized_preconditioner.regularization;
+
+            result.preconditioner_condition_number_upper_bound =
+                regularized_preconditioner.condition_number_upper_bound;
+        }
     }
 
     // Validate and evaluate the original reduced objective.
@@ -177,9 +207,15 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             "SE3 RTR: reduced residual disagrees with reduced objective.");
     }
 
-    Eigen::VectorXd gradient =
-        evaluateSparserSE3RiemannianGradient(
+    // Cache the ambient Euclidean gradient at the current iterate.
+    // It remains constant throughout the inner pTCG solve.
+    Eigen::VectorXd euclidean_gradient =
+        evaluateSparserSE3ReducedGradient(
             problem, result.rotations);
+
+    Eigen::VectorXd gradient =
+        projectSparserSE3AmbientToTangent(
+            result.rotations, euclidean_gradient);
 
     applyRotationGauge(
         gradient, options.fixed_rotation_poses);
@@ -222,8 +258,11 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
         // Hessian operator restricted to the gauge-fixed tangent space.
         SparserSE3LinearOperator hessian_operator =
-            [&problem, &current_rotations, &options](
+            [&problem, &current_rotations, &euclidean_gradient, &options](
                 const Eigen::VectorXd& input) {
+
+                auto* prof = getActiveSparserSE3ProfileStats();
+                const auto t0 = std::chrono::steady_clock::now();
 
                 Eigen::VectorXd tangent =
                     projectSparserSE3AmbientToTangent(
@@ -234,10 +273,19 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
                 Eigen::VectorXd output =
                     applySparserSE3RiemannianHessian(
-                        problem, current_rotations, tangent);
+                        problem, current_rotations, tangent,
+                        euclidean_gradient,
+                        options.use_row_grouped_operator);
 
                 applyRotationGauge(
                     output, options.fixed_rotation_poses);
+
+                if (prof) {
+                    const auto t1 = std::chrono::steady_clock::now();
+                    ++prof->hessian_op_calls;
+                    prof->hessian_op_total_us +=
+                        std::chrono::duration<double, std::micro>(t1 - t0).count();
+                }
 
                 return output;
             };
@@ -248,11 +296,23 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
         if (options.use_regularized_cholesky_preconditioner) {
             tangent_preconditioner =
                 [&regularized_preconditioner,
+                 &preconditioner_workspace,
+                 &row_grouped_preconditioner,
+                 &row_grouped_workspace,
                  &current_rotations,
                  &options](const Eigen::VectorXd& input) {
 
+                    auto* prof = getActiveSparserSE3ProfileStats();
+                    const auto t0 = std::chrono::steady_clock::now();
+
                     const Eigen::VectorXd ambient =
-                        regularized_preconditioner.apply(input);
+                        options.use_row_grouped_preconditioner
+                            ? row_grouped_preconditioner.apply(
+                                  input, row_grouped_workspace)
+                            : regularized_preconditioner.apply(
+                                  input, preconditioner_workspace);
+
+                    const auto t1 = std::chrono::steady_clock::now();
 
                     Eigen::VectorXd tangent =
                         projectSparserSE3AmbientToTangent(
@@ -260,6 +320,15 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
                     applyRotationGauge(
                         tangent, options.fixed_rotation_poses);
+
+                    if (prof) {
+                        const auto t2 = std::chrono::steady_clock::now();
+                        ++prof->precond_apply_calls;
+                        prof->precond_solve_us +=
+                            std::chrono::duration<double, std::micro>(t1 - t0).count();
+                        prof->precond_proj_us +=
+                            std::chrono::duration<double, std::micro>(t2 - t1).count();
+                    }
 
                     return tangent;
                 };
@@ -297,6 +366,22 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
         if (subproblem.negative_curvature) {
             ++result.negative_curvature_steps;
+        }
+
+        if (auto* prof = getActiveSparserSE3ProfileStats()) {
+            ++prof->ptcg_subproblems;
+            prof->ptcg_total_iters += static_cast<std::uint64_t>(subproblem.iterations);
+            if (subproblem.converged) {
+                ++prof->ptcg_exit_converged;
+            } else if (subproblem.reached_boundary && subproblem.negative_curvature) {
+                ++prof->ptcg_exit_neg_curv;
+            } else if (subproblem.reached_boundary) {
+                ++prof->ptcg_exit_tr_boundary;
+            } else if (subproblem.hit_iteration_limit) {
+                ++prof->ptcg_exit_max_iters;
+            } else {
+                ++prof->ptcg_exit_other;
+            }
         }
 
         Eigen::VectorXd step = subproblem.step;
@@ -386,9 +471,13 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
             ++result.accepted_steps;
 
-            gradient =
-                evaluateSparserSE3RiemannianGradient(
+            euclidean_gradient =
+                evaluateSparserSE3ReducedGradient(
                     problem, result.rotations);
+
+            gradient =
+                projectSparserSE3AmbientToTangent(
+                    result.rotations, euclidean_gradient);
 
             applyRotationGauge(
                 gradient, options.fixed_rotation_poses);
@@ -418,8 +507,8 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
     // Recompute diagnostics at the final accepted iterate.
     gradient =
-        evaluateSparserSE3RiemannianGradient(
-            problem, result.rotations);
+        projectSparserSE3AmbientToTangent(
+            result.rotations, euclidean_gradient);
 
     applyRotationGauge(
         gradient, options.fixed_rotation_poses);

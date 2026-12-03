@@ -6,6 +6,8 @@ project(
     LANGUAGES CXX
 )
 
+add_compile_options(-march=native)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -192,6 +194,37 @@ if(BUILD_TESTING)
     target_link_libraries(
         benchmark_sparser_varpro_se3_garage_full
         PRIVATE sparser_varpro_se3_coefficients
+    )
+
+
+    add_executable(
+        benchmark_phase2_baselines
+        benchmarks/benchmark_phase2_baselines.cpp
+    )
+
+    target_include_directories(
+        benchmark_phase2_baselines
+        PRIVATE
+            /usr/include/suitesparse
+            /home/prathmesh2931/cora/include
+            /home/prathmesh2931/cora/libs/Optimization/include
+            /home/prathmesh2931/cora/libs/Preconditioners/Preconditioners/ILDL/include
+            /home/prathmesh2931/cora/libs/Preconditioners/Preconditioners/LSChol/include
+    )
+
+    target_link_libraries(
+        benchmark_phase2_baselines
+        PRIVATE
+            sparser_varpro_se3_coefficients
+            /home/prathmesh2931/cora/build/lib/libCORA.so
+            /home/prathmesh2931/cora/build/lib/libILDL.so
+            /home/prathmesh2931/cora/build/lib/libLSChol.so
+    )
+
+    set_target_properties(
+        benchmark_phase2_baselines
+        PROPERTIES
+            BUILD_RPATH "/home/prathmesh2931/cora/build/lib"
     )
 
 endif()

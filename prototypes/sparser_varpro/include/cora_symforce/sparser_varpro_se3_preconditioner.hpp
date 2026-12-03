@@ -5,7 +5,30 @@
 #include <Eigen/Core>
 #include <Eigen/SparseCore>
 
+#include <stdexcept>
+
 namespace cora_symforce {
+
+// Scratch storage reused by successive preconditioner applications.
+// One workspace must not be shared by simultaneous solver threads.
+struct SparserSE3PreconditionerWorkspace {
+    Eigen::VectorXd padded_rhs;
+    Eigen::VectorXd forward;
+    Eigen::VectorXd backward;
+    Eigen::VectorXd full_solution;
+
+    void resize(Eigen::Index full_dimension) {
+        if (full_dimension < 0) {
+            throw std::invalid_argument(
+                "Preconditioner workspace: invalid dimension.");
+        }
+
+        padded_rhs.resize(full_dimension);
+        forward.resize(full_dimension);
+        backward.resize(full_dimension);
+        full_solution.resize(full_dimension);
+    }
+};
 
 struct SparserSE3RegularizedCholeskyPreconditioner {
     using SparseMatrix = SparserSE3ReducedProblem::SparseMatrix;
@@ -25,7 +48,14 @@ struct SparserSE3RegularizedCholeskyPreconditioner {
     double spectral_upper_bound = 0.0;
     double condition_number_upper_bound = 0.0;
 
+    // Compatibility interface. Creates temporary workspace.
     Eigen::VectorXd apply(const Eigen::VectorXd& rhs) const;
+
+    // Reuses caller-owned scratch buffers. Prepare the workspace
+    // once with resize(full_dimension) before the iterative solve.
+    Eigen::VectorXd apply(
+        const Eigen::VectorXd& rhs,
+        SparserSE3PreconditionerWorkspace& workspace) const;
 };
 
 /**
@@ -46,6 +76,58 @@ struct SparserSE3RegularizedCholeskyPreconditioner {
  */
 SparserSE3RegularizedCholeskyPreconditioner
 buildSparserSE3RegularizedCholeskyPreconditioner(
+    const SparserSE3ReducedProblem& problem,
+    double max_condition_number = 1e6);
+
+struct SparserSE3RowGroupedPreconditionerWorkspace {
+    Eigen::Matrix<double, Eigen::Dynamic, 3> padded_rhs_bar;
+    Eigen::Matrix<double, Eigen::Dynamic, 3> work_bar;
+    Eigen::Matrix<double, Eigen::Dynamic, 3> full_solution_bar;
+
+    void resize(int full_row_dimension) {
+        if (full_row_dimension < 0) {
+            throw std::invalid_argument(
+                "SE3 row-grouped preconditioner workspace: dimension must be non-negative.");
+        }
+        padded_rhs_bar.resize(full_row_dimension, 3);
+        work_bar.resize(full_row_dimension, 3);
+        full_solution_bar.resize(full_row_dimension, 3);
+    }
+};
+
+/**
+ * Row-grouped 4N x 4N augmented regularized Cholesky preconditioner.
+ *
+ * Exploits M_mu = P^T (I_3 kron M_bar_mu) P under scalar weights while
+ * preserving all N translation variables and exact V1.1 regularization.
+ */
+struct SparserSE3RowGroupedCholeskyPreconditioner {
+    using SparseMatrix = SparserSE3ReducedProblem::SparseMatrix;
+    using StorageIndex = SparseMatrix::StorageIndex;
+    using Permutation = Eigen::PermutationMatrix<
+        Eigen::Dynamic, Eigen::Dynamic, StorageIndex>;
+
+    SparseMatrix L_bar;
+    SparseMatrix Lt_bar;
+    Permutation permutation_bar;
+
+    int num_poses = 0;
+    int constrained_row_dimension = 0;  // 3 * N
+    int full_row_dimension = 0;         // 4 * N
+
+    double regularization = 0.0;
+    double spectral_upper_bound = 0.0;
+    double condition_number_upper_bound = 0.0;
+
+    Eigen::VectorXd apply(const Eigen::VectorXd& rhs) const;
+
+    Eigen::VectorXd apply(
+        const Eigen::VectorXd& rhs,
+        SparserSE3RowGroupedPreconditionerWorkspace& workspace) const;
+};
+
+SparserSE3RowGroupedCholeskyPreconditioner
+buildSparserSE3RowGroupedCholeskyPreconditioner(
     const SparserSE3ReducedProblem& problem,
     double max_condition_number = 1e6);
 

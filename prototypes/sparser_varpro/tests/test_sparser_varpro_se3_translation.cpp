@@ -1,3 +1,4 @@
+#include "cora_symforce/sparser_varpro_se3_reduced.hpp"
 #include "cora_symforce/sparser_varpro_se3_translation.hpp"
 
 #include <Eigen/Geometry>
@@ -120,58 +121,78 @@ Eigen::VectorXd solveStoredCholesky(
     const SparserSE3TranslationFactorization& factorization,
     const Eigen::VectorXd& rhs) {
 
-    if (!factorization.cholesky_computed) {
-        if (rhs.size() != 0) {
-            throw std::invalid_argument("Expected empty right-hand side.");
-        }
-        return Eigen::VectorXd(0);
-    }
-
-    const Eigen::VectorXd permuted_rhs =
-        factorization.permutationP * rhs;
-
-    const Eigen::VectorXd forward =
-        factorization.L.triangularView<Eigen::Lower>().solve(
-            permuted_rhs);
-
-    const Eigen::VectorXd backward =
-        factorization.L.transpose()
-            .triangularView<Eigen::Upper>().solve(forward);
-
-    return factorization.permutationP.transpose() * backward;
+    return cora_symforce::solveSparserSE3TranslationMetric(
+        factorization, rhs);
 }
 
 void verifyCholeskySolve(
     const SparserSE3TranslationFactorization& factorization) {
 
-    if (factorization.G.rows() == 0) {
+    const Eigen::Index nfree =
+        factorization.num_free_translation_poses;
+
+    const Eigen::Index dimension = 3 * nfree;
+
+    if (dimension == 0) {
         return;
     }
 
-    Eigen::VectorXd rhs(factorization.G.rows());
+    Eigen::VectorXd rhs(dimension);
 
     for (Eigen::Index i = 0; i < rhs.size(); ++i) {
         rhs(i) = std::sin(0.31 * static_cast<double>(i + 1));
     }
 
-    const Eigen::VectorXd sparse_solution =
+    const Eigen::VectorXd scalar_solution =
         solveStoredCholesky(factorization, rhs);
 
-    const Eigen::MatrixXd dense_G =
-        Eigen::MatrixXd(factorization.G);
+    // Small dense reference using the original full coordinate Gram.
+    const Eigen::MatrixXd G_reference =
+        Eigen::MatrixXd(
+            factorization.C.transpose() * factorization.C);
 
     const Eigen::VectorXd dense_solution =
-        dense_G.ldlt().solve(rhs);
+        G_reference.ldlt().solve(rhs);
 
     expect(
-        (sparse_solution - dense_solution).norm() <
+        (scalar_solution - dense_solution).norm() <
             1e-10 * std::max(1.0, dense_solution.norm()),
-        "Permutation-aware Cholesky solve disagrees with dense solve.");
+        "Scalar Laplacian solve disagrees with dense full-coordinate solve.");
 
     expect(
-        (factorization.G * sparse_solution - rhs).norm() <
+        (G_reference * scalar_solution - rhs).norm() <
             1e-10 * std::max(1.0, rhs.norm()),
-        "Cholesky solution has excessive residual.");
+        "Scalar Laplacian solution has excessive full-coordinate residual.");
+
+    // Verify the Kronecker block structure:
+    // every 3x3 pose block equals G_scalar(i,j) * I_3.
+
+    const Eigen::MatrixXd G_scalar =
+        Eigen::MatrixXd(factorization.G_scalar);
+
+    double max_block_error = 0.0;
+
+    for (Eigen::Index i = 0; i < nfree; ++i) {
+        for (Eigen::Index j = 0; j < nfree; ++j) {
+            for (int a = 0; a < 3; ++a) {
+                for (int b = 0; b < 3; ++b) {
+                    const double expected =
+                        (a == b) ? G_scalar(i, j) : 0.0;
+
+                    const double actual =
+                        G_reference(3 * i + a, 3 * j + b);
+
+                    max_block_error = std::max(
+                        max_block_error,
+                        std::abs(actual - expected));
+                }
+            }
+        }
+    }
+
+    expect(
+        max_block_error < 1e-12 * std::max(1.0, G_reference.norm()),
+        "Full translation Gram does not match scalar Kronecker structure.");
 }
 
 void testConnectedGraph() {
@@ -214,12 +235,20 @@ void testConnectedGraph() {
            factorization.C.cols() == 12,
            "Connected graph C dimensions are incorrect.");
 
+    expect(factorization.D.rows() == 6 &&
+           factorization.D.cols() == 4,
+           "Connected graph scalar incidence dimensions are incorrect.");
+
+    expect(
+        factorization.kronecker_structure_relative_error < 1e-12,
+        "Connected graph Kronecker structure validation failed.");
+
     expect(factorization.R.rows() == 12 &&
            factorization.R.cols() == 15,
            "Connected graph R dimensions are incorrect.");
 
-    expect(factorization.G.rows() == 12 &&
-           factorization.G.cols() == 12,
+    expect(factorization.G_scalar.rows() == 4 &&
+           factorization.G_scalar.cols() == 4,
            "Connected graph G dimensions are incorrect.");
 
     expect(factorization.cholesky_computed,
@@ -249,8 +278,8 @@ void testConnectedGraph() {
               << " x " << factorization.C.cols() << "\n"
               << "       R: " << factorization.R.rows()
               << " x " << factorization.R.cols() << "\n"
-              << "       G: " << factorization.G.rows()
-              << " x " << factorization.G.cols() << "\n"
+              << "       G: " << factorization.G_scalar.rows()
+              << " x " << factorization.G_scalar.cols() << "\n"
               << "       Af = C*R error: "
               << factorization.factorization_relative_error << "\n"
               << "       Permuted G = L*L^T error: "
@@ -349,8 +378,8 @@ void testNoTranslationConstraints() {
            factorization.R.cols() == 9,
            "R should have zero rows.");
 
-    expect(factorization.G.rows() == 0 &&
-           factorization.G.cols() == 0,
+    expect(factorization.G_scalar.rows() == 0 &&
+           factorization.G_scalar.cols() == 0,
            "G should be empty.");
 
     expect(!factorization.cholesky_computed,

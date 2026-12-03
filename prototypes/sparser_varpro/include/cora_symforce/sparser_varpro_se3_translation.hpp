@@ -33,9 +33,14 @@ struct SparserSE3TranslationFactorization {
 
     SparseMatrix C;
     SparseMatrix R;
-    SparseMatrix G;
-    SparseMatrix L;
 
+    // Scalar weighted incidence and graph Laplacian.
+    // C^T C is represented implicitly as L_t kron I_3.
+    SparseMatrix D;
+    SparseMatrix G_scalar;
+    SparseMatrix L_scalar;
+
+    // Permutation associated with the scalar Laplacian Cholesky.
     Eigen::PermutationMatrix<
         Eigen::Dynamic, Eigen::Dynamic, int> permutationP;
 
@@ -49,6 +54,7 @@ struct SparserSE3TranslationFactorization {
 
     double factorization_relative_error = 0.0;
     double cholesky_relative_error = 0.0;
+    double kronecker_structure_relative_error = 0.0;
 
     bool cholesky_computed = false;
 };

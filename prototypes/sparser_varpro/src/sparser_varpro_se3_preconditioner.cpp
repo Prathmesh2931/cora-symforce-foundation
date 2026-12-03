@@ -14,6 +14,18 @@ Eigen::VectorXd
 SparserSE3RegularizedCholeskyPreconditioner::apply(
     const Eigen::VectorXd& rhs) const {
 
+    SparserSE3PreconditionerWorkspace workspace;
+    workspace.resize(full_dimension);
+
+    return apply(rhs, workspace);
+}
+
+
+Eigen::VectorXd
+SparserSE3RegularizedCholeskyPreconditioner::apply(
+    const Eigen::VectorXd& rhs,
+    SparserSE3PreconditionerWorkspace& workspace) const {
+
     if (rhs.size() != constrained_dimension) {
         throw std::invalid_argument(
             "SE3 preconditioner: incorrect reduced RHS dimension.");
@@ -36,37 +48,46 @@ SparserSE3RegularizedCholeskyPreconditioner::apply(
             "SE3 preconditioner: factorization is not initialized.");
     }
 
-    // Bottom-padding:
+    if (workspace.padded_rhs.size() != full_dimension ||
+        workspace.forward.size() != full_dimension ||
+        workspace.backward.size() != full_dimension ||
+        workspace.full_solution.size() != full_dimension) {
+
+        throw std::logic_error(
+            "SE3 preconditioner: workspace has incorrect dimensions.");
+    }
+
+    // Bottom-padding: [rhs_reduced; 0].
+    workspace.padded_rhs.setZero();
+    workspace.padded_rhs.head(constrained_dimension) = rhs;
+
+    // P Q_mu P^T = L L^T.
     //
-    // [rhs_reduced; 0]
-    Eigen::VectorXd padded_rhs =
-        Eigen::VectorXd::Zero(full_dimension);
+    // Reuse all full-dimensional vectors and perform triangular
+    // solves in place, avoiding temporary solve-result vectors.
 
-    padded_rhs.head(constrained_dimension) = rhs;
+    workspace.forward =
+        permutation * workspace.padded_rhs;
 
-    // Eigen sparse Cholesky convention:
-    //
-    // P Q_mu P^T = L L^T
-    const Eigen::VectorXd permuted_rhs =
-        permutation * padded_rhs;
+    L.triangularView<Eigen::Lower>().solveInPlace(
+        workspace.forward);
 
-    const Eigen::VectorXd forward =
-        L.triangularView<Eigen::Lower>().solve(
-            permuted_rhs);
+    workspace.backward = workspace.forward;
 
-    const Eigen::VectorXd backward =
-        Lt.triangularView<Eigen::Upper>().solve(
-            forward);
+    Lt.triangularView<Eigen::Upper>().solveInPlace(
+        workspace.backward);
 
-    const Eigen::VectorXd full_solution =
-        permutation.transpose() * backward;
+    workspace.full_solution =
+        permutation.transpose() * workspace.backward;
 
-    if (!full_solution.allFinite()) {
+    if (!workspace.full_solution.allFinite()) {
         throw std::runtime_error(
             "SE3 preconditioner: non-finite solution.");
     }
 
-    return full_solution.head(constrained_dimension);
+    // The reduced result is the rotational part of the full solution.
+    // This returned vector is still allocated by the existing API.
+    return workspace.full_solution.head(constrained_dimension);
 }
 
 
@@ -237,6 +258,207 @@ buildSparserSE3RegularizedCholeskyPreconditioner(
 
     result.condition_number_upper_bound =
         (spectral_bound + mu) / mu;
+
+    return result;
+}
+
+Eigen::VectorXd
+SparserSE3RowGroupedCholeskyPreconditioner::apply(
+    const Eigen::VectorXd& rhs) const {
+
+    SparserSE3RowGroupedPreconditionerWorkspace workspace;
+    workspace.resize(full_row_dimension);
+    return apply(rhs, workspace);
+}
+
+Eigen::VectorXd
+SparserSE3RowGroupedCholeskyPreconditioner::apply(
+    const Eigen::VectorXd& rhs,
+    SparserSE3RowGroupedPreconditionerWorkspace& workspace) const {
+
+    const int expected_rhs = 3 * constrained_row_dimension;
+    if (rhs.size() != expected_rhs) {
+        throw std::invalid_argument(
+            "SE3 row-grouped preconditioner: incorrect reduced RHS dimension.");
+    }
+
+    if (!rhs.allFinite()) {
+        throw std::invalid_argument(
+            "SE3 row-grouped preconditioner: non-finite RHS.");
+    }
+
+    if (num_poses <= 0 ||
+        constrained_row_dimension != 3 * num_poses ||
+        full_row_dimension != 4 * num_poses ||
+        L_bar.rows() != full_row_dimension ||
+        L_bar.cols() != full_row_dimension ||
+        Lt_bar.rows() != full_row_dimension ||
+        Lt_bar.cols() != full_row_dimension ||
+        permutation_bar.size() != full_row_dimension) {
+        throw std::logic_error(
+            "SE3 row-grouped preconditioner: factorization is not initialized.");
+    }
+
+    if (workspace.padded_rhs_bar.rows() != full_row_dimension ||
+        workspace.work_bar.rows() != full_row_dimension ||
+        workspace.full_solution_bar.rows() != full_row_dimension) {
+        throw std::logic_error(
+            "SE3 row-grouped preconditioner: workspace has incorrect dimensions.");
+    }
+
+    // Bottom-padding in row-grouped coordinates: [RHS_bar (3N x 3); 0 (N x 3)].
+    workspace.padded_rhs_bar.setZero();
+    Eigen::Map<const Eigen::Matrix<double, 3, Eigen::Dynamic>> rhs_cols(
+        rhs.data(), 3, constrained_row_dimension);
+    workspace.padded_rhs_bar.topRows(constrained_row_dimension) =
+        rhs_cols.transpose();
+
+    // P M_bar_mu P^T = L_bar L_bar^T on 3 RHS simultaneously.
+    workspace.work_bar = permutation_bar * workspace.padded_rhs_bar;
+    L_bar.triangularView<Eigen::Lower>().solveInPlace(workspace.work_bar);
+    Lt_bar.triangularView<Eigen::Upper>().solveInPlace(workspace.work_bar);
+    workspace.full_solution_bar = permutation_bar.transpose() * workspace.work_bar;
+
+    if (!workspace.full_solution_bar.allFinite()) {
+        throw std::runtime_error(
+            "SE3 row-grouped preconditioner: non-finite solution.");
+    }
+
+    Eigen::VectorXd out(expected_rhs);
+    Eigen::Map<Eigen::Matrix<double, 3, Eigen::Dynamic>>(
+        out.data(), 3, constrained_row_dimension) =
+        workspace.full_solution_bar.topRows(constrained_row_dimension).transpose();
+
+    return out;
+}
+
+SparserSE3RowGroupedCholeskyPreconditioner
+buildSparserSE3RowGroupedCholeskyPreconditioner(
+    const SparserSE3ReducedProblem& problem,
+    double max_condition_number) {
+
+    using SparseMatrix =
+        SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix;
+    using StorageIndex =
+        SparserSE3RowGroupedCholeskyPreconditioner::StorageIndex;
+    using Triplet = Eigen::Triplet<double, StorageIndex>;
+
+    if (!(max_condition_number > 1.0) ||
+        !std::isfinite(max_condition_number)) {
+        throw std::invalid_argument(
+            "SE3 row-grouped preconditioner: condition-number target must exceed one.");
+    }
+
+    const SparseMatrix& Ac = problem.Ac;
+    const SparseMatrix Af = problem.translation.C * problem.translation.R;
+    const int n = problem.translation.num_poses;
+    const int m = problem.translation.num_edges;
+
+    if (n <= 0 || m <= 0 ||
+        Ac.rows() != 12 * m || Af.rows() != 12 * m ||
+        Ac.cols() != 9 * n || Af.cols() != 3 * n) {
+        throw std::invalid_argument(
+            "SE3 row-grouped preconditioner: inconsistent Ac/Af dimensions.");
+    }
+
+    const int nc_bar = 3 * n;
+    const int nf_bar = n;
+    const int nfull_bar = 4 * n;
+    const int nrows_bar = 4 * m;
+
+    // Extract single-axis row-grouped A_bar (4M x 4N) from r=0 slice of [Ac Af].
+    std::vector<Triplet> triplets;
+    triplets.reserve(static_cast<std::size_t>((Ac.nonZeros() + Af.nonZeros()) / 3 + 1));
+
+    for (int col_bar = 0; col_bar < nc_bar; ++col_bar) {
+        const int col0 = 3 * col_bar;
+        for (SparseMatrix::InnerIterator it(Ac, col0); it; ++it) {
+            if (it.row() % 3 == 0) {
+                triplets.emplace_back(
+                    static_cast<StorageIndex>(it.row() / 3),
+                    static_cast<StorageIndex>(col_bar),
+                    it.value());
+            }
+        }
+    }
+
+    for (int pose = 0; pose < nf_bar; ++pose) {
+        const int col0 = 3 * pose;
+        for (SparseMatrix::InnerIterator it(Af, col0); it; ++it) {
+            if (it.row() % 3 == 0) {
+                triplets.emplace_back(
+                    static_cast<StorageIndex>(it.row() / 3),
+                    static_cast<StorageIndex>(nc_bar + pose),
+                    it.value());
+            }
+        }
+    }
+
+    SparseMatrix A_bar(nrows_bar, nfull_bar);
+    A_bar.setFromTriplets(triplets.begin(), triplets.end());
+    A_bar.makeCompressed();
+
+    // M_bar = A_bar^T A_bar (4N x 4N).
+    SparseMatrix M_bar = A_bar.transpose() * A_bar;
+    SparseMatrix Mt_bar = M_bar.transpose();
+    M_bar = M_bar + Mt_bar;
+    M_bar *= 0.5;
+    M_bar.makeCompressed();
+
+    // Exact same Gershgorin bound as full 12N matrix.
+    Eigen::VectorXd row_sums = Eigen::VectorXd::Zero(nfull_bar);
+    for (StorageIndex outer = 0; outer < M_bar.outerSize(); ++outer) {
+        for (SparseMatrix::InnerIterator it(M_bar, outer); it; ++it) {
+            row_sums(it.row()) += std::abs(it.value());
+        }
+    }
+
+    const double spectral_bound =
+        row_sums.size() == 0 ? 0.0 : row_sums.maxCoeff();
+
+    if (!std::isfinite(spectral_bound) || spectral_bound < 0.0) {
+        throw std::runtime_error(
+            "SE3 row-grouped preconditioner: invalid spectral bound.");
+    }
+
+    const double target = 1.0 + 0.9 * (max_condition_number - 1.0);
+    const double scale_floor =
+        std::numeric_limits<double>::epsilon() * std::max(1.0, spectral_bound);
+    const double mu = std::max(spectral_bound / (target - 1.0), scale_floor);
+
+    if (!(mu > 0.0) || !std::isfinite(mu)) {
+        throw std::runtime_error(
+            "SE3 row-grouped preconditioner: invalid regularization.");
+    }
+
+    for (int i = 0; i < nfull_bar; ++i) {
+        M_bar.coeffRef(i, i) += mu;
+    }
+    M_bar.makeCompressed();
+
+    Eigen::SimplicialLLT<
+        SparseMatrix,
+        Eigen::Lower,
+        Eigen::AMDOrdering<StorageIndex>> solver;
+    solver.compute(M_bar);
+
+    if (solver.info() != Eigen::Success) {
+        throw std::runtime_error(
+            "SE3 row-grouped preconditioner: sparse Cholesky factorization failed.");
+    }
+
+    SparserSE3RowGroupedCholeskyPreconditioner result;
+    result.L_bar = solver.matrixL();
+    result.Lt_bar = result.L_bar.transpose();
+    result.permutation_bar = solver.permutationP();
+
+    result.num_poses = n;
+    result.constrained_row_dimension = nc_bar;
+    result.full_row_dimension = nfull_bar;
+
+    result.regularization = mu;
+    result.spectral_upper_bound = spectral_bound;
+    result.condition_number_upper_bound = (spectral_bound + mu) / mu;
 
     return result;
 }

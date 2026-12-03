@@ -234,15 +234,43 @@ Eigen::VectorXd applySparserSE3RiemannianHessian(
     const Eigen::VectorXd& Xc,
     const Eigen::VectorXd& eta) {
 
+    // Compatibility path: compute the ambient gradient once here.
+    const Eigen::VectorXd euclidean_gradient =
+        evaluateSparserSE3ReducedGradient(problem, Xc);
+
+    return applySparserSE3RiemannianHessian(
+        problem, Xc, eta, euclidean_gradient);
+}
+
+
+Eigen::VectorXd applySparserSE3RiemannianHessian(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& eta,
+    const Eigen::VectorXd& euclidean_gradient) {
+    return applySparserSE3RiemannianHessian(
+        problem, Xc, eta, euclidean_gradient, false);
+}
+
+Eigen::VectorXd applySparserSE3RiemannianHessian(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& eta,
+    const Eigen::VectorXd& euclidean_gradient,
+    bool use_row_grouped_operator) {
+
     validateTangent(
         Xc, eta,
         "applySparserSE3RiemannianHessian");
 
-    const Eigen::VectorXd euclidean_gradient =
-        evaluateSparserSE3ReducedGradient(problem, Xc);
+    validateVectorPair(
+        Xc, euclidean_gradient,
+        "cached Euclidean gradient");
 
     const Eigen::VectorXd euclidean_hessian_eta =
-        applySparserSE3ReducedHessian(problem, eta);
+        use_row_grouped_operator
+            ? applySparserSE3ReducedHessianRowGrouped(problem, eta)
+            : applySparserSE3ReducedHessian(problem, eta);
 
     const Eigen::Index n = Xc.size() / 9;
 

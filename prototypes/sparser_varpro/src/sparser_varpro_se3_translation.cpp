@@ -265,6 +265,109 @@ factorizeSparserSE3Translations(
     result.C.makeCompressed();
 
     // --------------------------------------------------------
+    // 3b. Construct scalar weighted translation incidence D.
+    //
+    // C stores three identical coordinate copies of this
+    // scalar incidence matrix:
+    //
+    //     C^T C = L_t kron I_3
+    //
+    // The scalar column k corresponds to full columns
+    // 3*k, 3*k+1, and 3*k+2 in C.
+    // --------------------------------------------------------
+
+    result.D.resize(m, free_pose_count);
+
+    std::vector<Triplet> d_triplets;
+    d_triplets.reserve(2 * measurements.size());
+
+    for (int edge = 0; edge < m; ++edge) {
+        const auto& measurement =
+            measurements[static_cast<std::size_t>(edge)];
+
+        if (!std::isfinite(measurement.tau) ||
+            measurement.tau < 0.0) {
+            throw std::invalid_argument(
+                "SE3 translation: invalid scalar translation weight.");
+        }
+
+        if (measurement.tau == 0.0) {
+            continue;
+        }
+
+        const double sqrt_tau = std::sqrt(measurement.tau);
+
+        const int i = static_cast<int>(measurement.i);
+        const int j = static_cast<int>(measurement.j);
+
+        const int base_i =
+            result.reduced_col_by_pose[static_cast<std::size_t>(i)];
+
+        const int base_j =
+            result.reduced_col_by_pose[static_cast<std::size_t>(j)];
+
+        if (base_i >= 0) {
+            d_triplets.emplace_back(edge, base_i / 3, -sqrt_tau);
+        }
+
+        if (base_j >= 0) {
+            d_triplets.emplace_back(edge, base_j / 3, sqrt_tau);
+        }
+    }
+
+    result.D.setFromTriplets(
+        d_triplets.begin(), d_triplets.end());
+
+    result.D.makeCompressed();
+
+    // Independently reconstruct the expected 12-row-per-edge
+    // translation coefficient matrix from the scalar incidence.
+    //
+    // This explicitly verifies that the Kronecker assumption
+    // agrees with the assembled C matrix.
+
+    std::vector<Triplet> expanded_triplets;
+    expanded_triplets.reserve(
+        static_cast<std::size_t>(3 * result.D.nonZeros()));
+
+    for (int scalar_col = 0;
+         scalar_col < result.D.outerSize();
+         ++scalar_col) {
+
+        for (SparseMatrix::InnerIterator it(result.D, scalar_col);
+             it; ++it) {
+
+            const int edge = static_cast<int>(it.row());
+
+            for (int axis = 0; axis < 3; ++axis) {
+                expanded_triplets.emplace_back(
+                    12 * edge + 9 + axis,
+                    3 * scalar_col + axis,
+                    it.value());
+            }
+        }
+    }
+
+    SparseMatrix expanded_C(rows, reduced_dimension);
+
+    expanded_C.setFromTriplets(
+        expanded_triplets.begin(), expanded_triplets.end());
+
+    expanded_C.makeCompressed();
+
+    result.kronecker_structure_relative_error =
+        relativeSparseError(result.C, expanded_C);
+
+    if (result.kronecker_structure_relative_error > tolerance) {
+        throw std::runtime_error(
+            "SE3 translation: scalar incidence does not reproduce C. "
+            "Relative error = " +
+            std::to_string(
+                result.kronecker_structure_relative_error));
+    }
+
+
+    // --------------------------------------------------------
     // 4. Construct R: q_p = t_p - t_component_anchor.
     // --------------------------------------------------------
 
@@ -320,48 +423,60 @@ factorizeSparserSE3Translations(
     }
 
     // --------------------------------------------------------
-    // 6. Reduced metric G = C^T C.
-    // --------------------------------------------------------
-
-    result.G = result.C.transpose() * result.C;
-    result.G.makeCompressed();
 
     // --------------------------------------------------------
-    // 7. Sparse Cholesky: P G P^T = L L^T.
+    // 6. Scalar translation metric.
+    //
+    //     G_scalar = D^T D
+    //
+    // The original vector metric is permutation-equivalent to
+    // I_3 kron G_scalar.
     // --------------------------------------------------------
 
-    result.L.resize(reduced_dimension, reduced_dimension);
+    result.G_scalar = result.D.transpose() * result.D;
+    result.G_scalar.makeCompressed();
 
-    if (reduced_dimension > 0) {
+    // --------------------------------------------------------
+    // 7. Sparse Cholesky of the scalar Laplacian.
+    // --------------------------------------------------------
+
+    const int scalar_dimension = free_pose_count;
+
+    result.L_scalar.resize(
+        scalar_dimension, scalar_dimension);
+
+    if (scalar_dimension > 0) {
         Eigen::SimplicialLLT<SparseMatrix> llt;
 
-        llt.compute(result.G);
+        llt.compute(result.G_scalar);
 
         if (llt.info() != Eigen::Success) {
             throw std::runtime_error(
-                "SE3 translation: sparse Cholesky failed.");
+                "SE3 translation: scalar Laplacian Cholesky failed.");
         }
 
-        result.L = llt.matrixL();
-        result.L.makeCompressed();
+        result.L_scalar = llt.matrixL();
+        result.L_scalar.makeCompressed();
 
         result.permutationP = llt.permutationP();
         result.cholesky_computed = true;
 
         const SparseMatrix permuted_G =
             result.permutationP *
-            result.G *
+            result.G_scalar *
             result.permutationP.transpose();
 
         const SparseMatrix reconstructed_G =
-            result.L * result.L.transpose();
+            result.L_scalar * result.L_scalar.transpose();
 
         result.cholesky_relative_error =
-            relativeSparseError(permuted_G, reconstructed_G);
+            relativeSparseError(
+                permuted_G, reconstructed_G);
 
         if (result.cholesky_relative_error > tolerance) {
             throw std::runtime_error(
-                "SE3 translation: permuted G != L*L^T. Relative error = " +
+                "SE3 translation: scalar permuted G != L*L^T. "
+                "Relative error = " +
                 std::to_string(result.cholesky_relative_error));
         }
     } else {

@@ -242,13 +242,31 @@ int main(int argc, char** argv) {
         const std::string input_path = argv[1];
         const std::string output_path = argv[2];
 
-        const bool use_preconditioner =
-            argc == 4 &&
-            std::string(argv[3]) == "--preconditioned";
+        bool use_preconditioner = false;
+        bool use_v12_op = false;
+        bool use_v12_precond = false;
 
-        if (argc == 4 && !use_preconditioner) {
-            throw std::runtime_error(
-                "Unknown option. Use --preconditioned.");
+        if (argc == 4) {
+            const std::string mode = argv[3];
+
+            if (mode == "--preconditioned") {
+                use_preconditioner = true;
+            } else if (mode == "--identity") {
+                use_preconditioner = false;
+            } else if (mode == "--v12-op") {
+                use_preconditioner = true;
+                use_v12_op = true;
+            } else if (mode == "--v12-precond") {
+                use_preconditioner = true;
+                use_v12_precond = true;
+            } else if (mode == "--v12") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+            } else {
+                throw std::invalid_argument(
+                    "Unknown option. Use --preconditioned, --v12-op, --v12-precond, or --v12.");
+            }
         }
 
         const auto total_start = Clock::now();
@@ -441,8 +459,13 @@ int main(int argc, char** argv) {
 
         options.use_regularized_cholesky_preconditioner =
             use_preconditioner;
+        options.use_row_grouped_operator = use_v12_op;
+        options.use_row_grouped_preconditioner = use_v12_precond;
 
         options.preconditioner_max_condition_number = 1e6;
+
+        cora_symforce::SparserSE3ProfileStats prof_stats{};
+        cora_symforce::setActiveSparserSE3ProfileStats(&prof_stats);
 
         const auto optimize_start = Clock::now();
 
@@ -451,6 +474,7 @@ int main(int argc, char** argv) {
                 problem, X_initial, options);
 
         const auto optimize_stop = Clock::now();
+        cora_symforce::setActiveSparserSE3ProfileStats(nullptr);
 
         // --------------------------------------------------------
         // 9. Recover optimal translations.
@@ -736,6 +760,29 @@ int main(int argc, char** argv) {
             << "Recovery, validation & I/O: " << post_and_misc_ms << " ms\n"
             << "Total: " << total_ms << " ms\n"
             << "Peak RSS: " << peak_rss_mb << " MB\n"
+
+            << "\n--- V1.1 Granular Profile ---\n"
+            << "Qc * v            : " << prof_stats.qcv_calls << " calls | " << (prof_stats.qcv_us / 1000.0) << " ms ("
+            << (prof_stats.qcv_calls ? prof_stats.qcv_us / prof_stats.qcv_calls : 0.0) << " us/call)\n"
+            << "B^T * v           : " << prof_stats.btv_calls << " calls | " << (prof_stats.btv_us / 1000.0) << " ms ("
+            << (prof_stats.btv_calls ? prof_stats.btv_us / prof_stats.btv_calls : 0.0) << " us/call)\n"
+            << "L_scalar solve    : " << prof_stats.trans_solve_calls << " calls | " << (prof_stats.trans_solve_us / 1000.0) << " ms ("
+            << (prof_stats.trans_solve_calls ? prof_stats.trans_solve_us / prof_stats.trans_solve_calls : 0.0) << " us/call)\n"
+            << "B * z             : " << prof_stats.bz_calls << " calls | " << (prof_stats.bz_us / 1000.0) << " ms ("
+            << (prof_stats.bz_calls ? prof_stats.bz_us / prof_stats.bz_calls : 0.0) << " us/call)\n"
+            << "Reduced Op Sum    : " << ((prof_stats.qcv_us + prof_stats.btv_us + prof_stats.trans_solve_us + prof_stats.bz_us) / 1000.0) << " ms\n"
+            << "Riemannian HVP    : " << prof_stats.hessian_op_calls << " calls | " << (prof_stats.hessian_op_total_us / 1000.0) << " ms ("
+            << (prof_stats.hessian_op_calls ? prof_stats.hessian_op_total_us / prof_stats.hessian_op_calls : 0.0) << " us/call)\n"
+            << "Precond Solve     : " << prof_stats.precond_apply_calls << " calls | " << (prof_stats.precond_solve_us / 1000.0) << " ms ("
+            << (prof_stats.precond_apply_calls ? prof_stats.precond_solve_us / prof_stats.precond_apply_calls : 0.0) << " us/call)\n"
+            << "Precond TangProj  : " << prof_stats.precond_apply_calls << " calls | " << (prof_stats.precond_proj_us / 1000.0) << " ms ("
+            << (prof_stats.precond_apply_calls ? prof_stats.precond_proj_us / prof_stats.precond_apply_calls : 0.0) << " us/call)\n"
+            << "pTCG Subproblems  : " << prof_stats.ptcg_subproblems << " (total iters=" << prof_stats.ptcg_total_iters << ")\n"
+            << "pTCG Exits        : converged=" << prof_stats.ptcg_exit_converged
+            << ", tr_boundary=" << prof_stats.ptcg_exit_tr_boundary
+            << ", neg_curv=" << prof_stats.ptcg_exit_neg_curv
+            << ", max_iters=" << prof_stats.ptcg_exit_max_iters
+            << ", other=" << prof_stats.ptcg_exit_other << "\n"
 
             << "\n--- Output files ---\n"
             << output_path << '\n'

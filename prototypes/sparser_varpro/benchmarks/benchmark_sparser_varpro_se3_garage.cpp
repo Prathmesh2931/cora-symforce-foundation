@@ -140,7 +140,9 @@ int main(int argc, char** argv) {
                 factor_stop - factor_start).count();
 
         const auto& C = factorization.C;
-        const auto& G = factorization.G;
+        // Benchmark-only V1 full-coordinate reference Gram.
+        // The V1.1 production solver factors G_scalar instead.
+        const SparserSE3SparseMatrix G = C.transpose() * C;
 
         require(C.cols() > 0, "No free translation variables.");
         require(C.rows() == b.size(), "C and RHS dimensions do not match.");

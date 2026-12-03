@@ -48,6 +48,22 @@ Eigen::VectorXd applySparserSE3RiemannianHessian(
     const Eigen::VectorXd& Xc,
     const Eigen::VectorXd& eta);
 
+// Cached-gradient overload. euclidean_gradient must equal
+// evaluateSparserSE3ReducedGradient(problem, Xc).
+// Useful when several HVPs are evaluated at the same RTR iterate.
+Eigen::VectorXd applySparserSE3RiemannianHessian(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& eta,
+    const Eigen::VectorXd& euclidean_gradient);
+
+Eigen::VectorXd applySparserSE3RiemannianHessian(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& eta,
+    const Eigen::VectorXd& euclidean_gradient,
+    bool use_row_grouped_operator);
+
 /**
  * Exponential-map retraction:
  *

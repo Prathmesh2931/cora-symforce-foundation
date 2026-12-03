@@ -38,6 +38,10 @@ struct SparserSE3RTROptions {
     bool use_regularized_cholesky_preconditioner = false;
     double preconditioner_max_condition_number = 1e6;
 
+    // V1.2 row-grouped spatial Kronecker acceleration flags.
+    bool use_row_grouped_operator = false;
+    bool use_row_grouped_preconditioner = false;
+
     /**
      * Fixed rotational gauge poses.
      *

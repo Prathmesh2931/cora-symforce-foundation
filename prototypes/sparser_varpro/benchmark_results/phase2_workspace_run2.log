@@ -1,0 +1,44 @@
+[VERIFIED] Full-Pose LM analytical Jacobian matches finite differences.
+[STAGE] Running Mode A (odometry)...
+Num pose-pose and pose-landmark measurements: 6275
+Num pose-pose, pose-landmark, and priors: 6275
+[STAGE] Running Mode B (projected)...
+Num pose-pose and pose-landmark measurements: 6275
+Num pose-pose, pose-landmark, and priors: 6275
+[VERIFIED] All 3 solvers match independent ambient objective to < 1e-7.
+
+====================================================================================================
+Solver                  Init       Conv  FinalCost      GradNorm     OutIt  LinWork  SetupMs   SolveMs   TotalMs   
+----------------------------------------------------------------------------------------------------
+SPARSER_V1_RegChol      odometry   YES   1.2819e+00     8.6646e-08   46     4291     91.07     14142.27  14233.33  
+CORA_Explicit_r3        odometry   NO    1.2819e+00     1.5768e-03   100    11119    69.71     10944.66  11014.37  
+FullPose_LM_SparseLDLT  odometry   YES   1.2819e+00     9.2433e-08   68     81       18.21     1559.67   1577.88   
+SPARSER_V1_RegChol      projected  YES   1.2819e+00     8.6646e-08   46     4291     78.91     13172.38  13251.28  
+CORA_Explicit_r3        projected  NO    1.2819e+00     6.8437e-04   100    14800    70.90     13414.80  13485.70  
+FullPose_LM_SparseLDLT  projected  YES   1.2819e+00     9.9026e-08   73     91       17.38     1501.27   1518.65   
+====================================================================================================
+Saved summary & traces to: prototypes/sparser_varpro/benchmark_results/phase2_workspace_run2_{summary,traces}.csv
+
+========================================================
+[SymBlockDiagProduct PATH PROFILE]
+Fast <3,3> calls : 78793 | avg: 14.89 us
+Fast <3,4> calls : 0
+Generic calls    : 0
+
+Observed (k,p) combinations:
+  k=3, p=3 : 78793 calls
+========================================================
+
+========================================================
+[HVP MICRO-PROFILE] Calls: 26141
+Zone                  | Avg (us) | Min (us) | Max (us)
+--------------------------------------------------------
+1. dataMatrixProduct  | 374.42 | 310.65 | 1241.68
+2. Stiefel Projection | 86.81 | 75.14 | 527.95
+3. Oblique Projection | 15.36 | 12.09 | 137.42
+--------------------------------------------------------
+TOTAL PROFILED HVP    | 476.59 | 402.87 | 1656.02
+--------------------------------------------------------
+C++ new/new[] observed in Zone 2: 0
+Allocations / HVP call: 0.00
+========================================================

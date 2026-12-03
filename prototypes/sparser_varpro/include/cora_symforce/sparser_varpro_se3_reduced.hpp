@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include <Eigen/Core>
 #include <Eigen/SparseCore>
 
@@ -41,6 +43,11 @@ struct SparserSE3ReducedProblem {
 
     int num_rotation_variables = 0;
     int num_residual_rows = 0;
+    // Row-grouped Kronecker single-axis blocks:
+    // Qc = P^T (I_3 kron Qc_bar) P, B = P^T (I_3 kron B_bar) P_trans
+    SparserSE3SparseMatrix Qc_bar;
+    SparserSE3SparseMatrix B_bar;
+    double row_grouped_operator_relative_error = 0.0;
 };
 
 /**
@@ -76,6 +83,16 @@ Eigen::VectorXd applySparserSE3ReducedNormalOperator(
     const Eigen::VectorXd& v);
 
 /**
+ * Row-grouped Kronecker reduced normal operator:
+ *
+ * Applies Qs_bar to the 3N x 3 row-grouped rotation matrix
+ * using a single 3-RHS sparse Cholesky back-solve on L_scalar.
+ */
+Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGrouped(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v);
+
+/**
  * Evaluate the reduced squared objective:
  *
  * F(Xc) = min_Xf ||Ac Xc + Af Xf||^2
@@ -104,6 +121,10 @@ Eigen::VectorXd applySparserSE3ReducedHessian(
     const SparserSE3ReducedProblem& problem,
     const Eigen::VectorXd& v);
 
+Eigen::VectorXd applySparserSE3ReducedHessianRowGrouped(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v);
+
 /**
  * Recover the anchor-fixed optimal translations.
  *
@@ -113,5 +134,40 @@ Eigen::VectorXd applySparserSE3ReducedHessian(
 Eigen::VectorXd recoverSparserSE3AnchorFixedTranslations(
     const SparserSE3ReducedProblem& problem,
     const Eigen::VectorXd& Xc);
+
+struct SparserSE3ProfileStats {
+    std::uint64_t qcv_calls = 0;
+    double qcv_us = 0.0;
+
+    std::uint64_t btv_calls = 0;
+    double btv_us = 0.0;
+
+    std::uint64_t trans_solve_calls = 0;
+    double trans_solve_us = 0.0;
+
+    std::uint64_t bz_calls = 0;
+    double bz_us = 0.0;
+
+    std::uint64_t hessian_op_calls = 0;
+    double hessian_op_total_us = 0.0;
+
+    std::uint64_t precond_apply_calls = 0;
+    double precond_solve_us = 0.0;
+    double precond_proj_us = 0.0;
+
+    std::uint64_t outer_eval_calls = 0;
+    double outer_eval_us = 0.0;
+
+    std::uint64_t ptcg_subproblems = 0;
+    std::uint64_t ptcg_total_iters = 0;
+    std::uint64_t ptcg_exit_converged = 0;
+    std::uint64_t ptcg_exit_neg_curv = 0;
+    std::uint64_t ptcg_exit_tr_boundary = 0;
+    std::uint64_t ptcg_exit_max_iters = 0;
+    std::uint64_t ptcg_exit_other = 0;
+};
+
+void setActiveSparserSE3ProfileStats(SparserSE3ProfileStats* stats);
+SparserSE3ProfileStats* getActiveSparserSE3ProfileStats();
 
 }  // namespace cora_symforce

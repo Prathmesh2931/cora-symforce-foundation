@@ -110,7 +110,7 @@ Eigen::MatrixXd denseSchurReference(
 
     const Eigen::MatrixXd Qc = Eigen::MatrixXd(problem.Qc);
     const Eigen::MatrixXd B = Eigen::MatrixXd(problem.B);
-    const Eigen::MatrixXd G = Eigen::MatrixXd(problem.translation.G);
+    const Eigen::MatrixXd G = Eigen::MatrixXd(problem.translation.C.transpose() * problem.translation.C);
 
     if (G.rows() == 0) {
         return Qc;
@@ -182,6 +182,34 @@ void testMatrixFreeOperatorAgainstDenseReference() {
     std::cout << "[PASS] Matrix-free operator vs dense Schur reference\n";
 }
 
+void testRowGroupedOperatorParity() {
+    const auto f = makeConnectedFixture();
+
+    expect(
+        f.reduced.row_grouped_operator_relative_error < 1e-14,
+        "Row-grouped operator Kronecker symmetry error exceeds 1e-14.");
+
+    for (int trial = 0; trial < 5; ++trial) {
+        const Eigen::VectorXd v =
+            makeTestVector(f.reduced.num_rotation_variables, 0.41 * trial + 0.1);
+
+        const Eigen::VectorXd v11 =
+            cora_symforce::applySparserSE3ReducedNormalOperator(f.reduced, v);
+
+        const Eigen::VectorXd v12 =
+            cora_symforce::applySparserSE3ReducedNormalOperatorRowGrouped(f.reduced, v);
+
+        const double rel_err =
+            (v12 - v11).norm() / std::max(1.0, v11.norm());
+
+        expect(
+            rel_err < 1e-14,
+            "Row-grouped reduced operator parity error exceeds 1e-14.");
+    }
+
+    std::cout << "[PASS] Row-grouped reduced operator V1.1 vs V1.2 parity (< 1e-14)\n";
+}
+
 void testReducedCostAgainstDenseReference() {
     const auto f = makeConnectedFixture();
 
@@ -192,7 +220,7 @@ void testReducedCostAgainstDenseReference() {
         f.reduced.B.transpose() * Xc;
 
     const Eigen::MatrixXd G =
-        Eigen::MatrixXd(f.translation.G);
+        Eigen::MatrixXd(f.translation.C.transpose() * f.translation.C);
 
     const Eigen::VectorXd q_reference =
         -G.ldlt().solve(rhs);
@@ -243,7 +271,7 @@ void testTranslationRecovery() {
         f.translation.R * recovered;
 
     const Eigen::VectorXd q_reference =
-        -Eigen::MatrixXd(f.translation.G).ldlt().solve(
+        -Eigen::MatrixXd(f.translation.C.transpose() * f.translation.C).ldlt().solve(
             f.reduced.B.transpose() * Xc);
 
     expect(
@@ -423,6 +451,7 @@ int main() {
     try {
         testReducedMatrixConstruction();
         testMatrixFreeOperatorAgainstDenseReference();
+        testRowGroupedOperatorParity();
         testReducedCostAgainstDenseReference();
         testTranslationRecovery();
         testGradientByFiniteDifference();
