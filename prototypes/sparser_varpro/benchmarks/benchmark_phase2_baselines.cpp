@@ -196,6 +196,89 @@ SolverBenchmarkResult runSparserV1(
     return res;
 }
 
+SolverBenchmarkResult runSparserV13(
+    const std::vector<Pose3State>& init_poses,
+    const std::vector<cora_symforce::RelativePoseMeasurement3>& measurements,
+    const std::vector<int>& fixed_poses,
+    const std::string& init_mode,
+    double grad_tol,
+    int max_iters) {
+    using namespace cora_symforce;
+    SolverBenchmarkResult res;
+    res.solver_name = "SPARSER_V13";
+    res.init_mode = init_mode;
+
+    const auto t_start = Clock::now();
+    const SparserSE3GraphAssembly graph =
+        assembleSparserSE3Graph(init_poses, measurements);
+    const SparserSE3TranslationFactorization trans_fac =
+        factorizeSparserSE3Translations(graph, measurements);
+    const SparserSE3ReducedProblem reduced =
+        buildSparserSE3ReducedProblem(graph, trans_fac);
+
+    const Eigen::VectorXd R0 = packSparserSE3GraphRotations(init_poses);
+
+    SparserSE3RTROptions opts;
+    opts.max_iterations = max_iters;
+    opts.gradient_tolerance = grad_tol;
+    opts.initial_radius = 0.5;
+    opts.maximum_radius = 100.0;
+    opts.ptcg_options.max_iterations = 150;
+    opts.ptcg_options.relative_tolerance = 1e-4;
+    opts.use_regularized_cholesky_preconditioner = true;
+    opts.preconditioner_max_condition_number = 1e8;
+    opts.use_row_grouped_operator = true;
+    opts.use_row_grouped_preconditioner = true;
+    opts.use_adaptive_ptcg_forcing = true;
+    opts.forcing_max_tolerance = 0.5;
+    opts.fixed_rotation_poses = fixed_poses;
+
+    const SparserSE3RTRResult rtr =
+        optimizeSparserSE3RotationsRTR(reduced, R0, opts);
+
+    const Eigen::VectorXd t_opt =
+        recoverSparserSE3AnchorFixedTranslations(reduced, rtr.rotations);
+    res.final_poses = unpackPoses(rtr.rotations, t_opt);
+    const auto t_end = Clock::now();
+
+    const double build_ms =
+        elapsedMs(t_start, t_end) - rtr.preconditioner_setup_ms - rtr.rtr_loop_ms;
+    res.setup_ms = std::max(0.0, build_ms) + rtr.preconditioner_setup_ms;
+    res.solve_ms = rtr.rtr_loop_ms;
+    res.total_ms = elapsedMs(t_start, t_end);
+
+    res.converged = rtr.converged;
+    res.status = rtr.status;
+    res.initial_cost = rtr.initial_cost;
+    res.final_cost = rtr.final_cost;
+    res.independent_ambient_cost =
+        evaluateSparserSE3AmbientGraph(graph, res.final_poses).squaredNorm();
+    res.cost_discrepancy =
+        std::abs(res.final_cost - res.independent_ambient_cost);
+    res.final_grad_norm = rtr.gradient_norm;
+    res.max_orthogonality_error =
+        computeMaxOrthogonalityError(res.final_poses);
+    res.outer_iterations = rtr.iterations;
+    res.inner_linear_work = rtr.total_ptcg_iterations;
+    res.peak_rss_mb = readPeakRssMb();
+
+    // Reconstruct approximate timestamps across RTR trace
+    const int steps = static_cast<int>(rtr.cost_history.size());
+    for (int k = 0; k < steps; ++k) {
+        TracePoint tp;
+        tp.iter = k;
+        tp.time_ms = res.setup_ms +
+            (steps > 1 ? res.solve_ms * (static_cast<double>(k) / (steps - 1)) : 0.0);
+        tp.objective = rtr.cost_history[static_cast<std::size_t>(k)];
+        tp.grad_norm = (k < static_cast<int>(rtr.gradient_norm_history.size()))
+                           ? rtr.gradient_norm_history[static_cast<std::size_t>(k)]
+                           : res.final_grad_norm;
+        tp.linear_work = 0;
+        res.trace.push_back(tp);
+    }
+    return res;
+}
+
 // ============================================================================
 // Solver 2: CORA Explicit (Fixed Rank r = 3, RegularizedCholesky)
 // ============================================================================
@@ -874,6 +957,8 @@ int main(int argc, char** argv) {
         // Mode A: Raw Odometry Initialization (R^(0), t^(0))
         all_results.push_back(runSparserV1(
             dataset.poses, measurements, fixed_poses, "odometry", grad_tol, max_iters));
+        all_results.push_back(runSparserV13(
+            dataset.poses, measurements, fixed_poses, "odometry", grad_tol, max_iters));
         all_results.push_back(runCoraExplicitRank3(
             graph0, dataset.poses, measurements, "odometry", grad_tol, max_iters));
         all_results.push_back(runFullPoseLM(
@@ -882,6 +967,8 @@ int main(int argc, char** argv) {
         std::cout << "[STAGE] Running Mode B (projected)..." << std::endl;
         // Mode B: Projected-Translation Initialization (R^(0), t*(R^(0)))
         all_results.push_back(runSparserV1(
+            projected_init_poses, measurements, fixed_poses, "projected", grad_tol, max_iters));
+        all_results.push_back(runSparserV13(
             projected_init_poses, measurements, fixed_poses, "projected", grad_tol, max_iters));
         all_results.push_back(runCoraExplicitRank3(
             graph0, projected_init_poses, measurements, "projected", grad_tol, max_iters));

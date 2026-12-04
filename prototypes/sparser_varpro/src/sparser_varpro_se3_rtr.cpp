@@ -352,6 +352,16 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
                 };
         }
 
+        SparserSE3PTCGOptions step_ptcg_options = options.ptcg_options;
+        if (options.use_adaptive_ptcg_forcing) {
+            const double forcing_tol = std::min(
+                options.forcing_max_tolerance,
+                std::sqrt(std::max(0.0, gradient_norm)));
+            step_ptcg_options.relative_tolerance = std::max(
+                options.ptcg_options.relative_tolerance,
+                forcing_tol);
+        }
+
         // Existing, already-tested PTCG implementation.
         const SparserSE2PTCGResult subproblem =
             solveSparserSE2PTCG(
@@ -359,7 +369,7 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
                 hessian_operator,
                 tangent_preconditioner,
                 radius,
-                options.ptcg_options);
+                step_ptcg_options);
 
         result.total_ptcg_iterations +=
             subproblem.iterations;

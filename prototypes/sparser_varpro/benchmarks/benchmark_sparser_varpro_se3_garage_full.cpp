@@ -245,6 +245,9 @@ int main(int argc, char** argv) {
         bool use_preconditioner = false;
         bool use_v12_op = false;
         bool use_v12_precond = false;
+        bool use_v13_forcing = false;
+        double forcing_max_tol = 0.5;
+        double cond_target = 1e6;
 
         if (argc == 4) {
             const std::string mode = argv[3];
@@ -263,6 +266,46 @@ int main(int argc, char** argv) {
                 use_preconditioner = true;
                 use_v12_op = true;
                 use_v12_precond = true;
+            } else if (mode == "--v13-forcing-02") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+                use_v13_forcing = true;
+                forcing_max_tol = 0.2;
+            } else if (mode == "--v13-forcing") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+                use_v13_forcing = true;
+                forcing_max_tol = 0.5;
+            } else if (mode == "--v13-mu-1e5") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+                use_v13_forcing = true;
+                forcing_max_tol = 0.5;
+                cond_target = 1e5;
+            } else if (mode == "--v13-mu-1e4") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+                use_v13_forcing = true;
+                forcing_max_tol = 0.5;
+                cond_target = 1e4;
+            } else if (mode == "--v13-mu-1e7") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+                use_v13_forcing = true;
+                forcing_max_tol = 0.5;
+                cond_target = 1e7;
+            } else if (mode == "--v13-mu-1e8") {
+                use_preconditioner = true;
+                use_v12_op = true;
+                use_v12_precond = true;
+                use_v13_forcing = true;
+                forcing_max_tol = 0.5;
+                cond_target = 1e8;
             } else {
                 throw std::invalid_argument(
                     "Unknown option. Use --preconditioned, --v12-op, --v12-precond, or --v12.");
@@ -461,8 +504,10 @@ int main(int argc, char** argv) {
             use_preconditioner;
         options.use_row_grouped_operator = use_v12_op;
         options.use_row_grouped_preconditioner = use_v12_precond;
+        options.use_adaptive_ptcg_forcing = use_v13_forcing;
+        options.forcing_max_tolerance = forcing_max_tol;
 
-        options.preconditioner_max_condition_number = 1e6;
+        options.preconditioner_max_condition_number = cond_target;
 
         cora_symforce::SparserSE3ProfileStats prof_stats{};
         cora_symforce::setActiveSparserSE3ProfileStats(&prof_stats);

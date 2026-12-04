@@ -351,9 +351,90 @@ Eigen::VectorXd applySparserSE3ReducedNormalOperator(
     return out;
 }
 
+namespace {
+
+inline void solveLowerScalarRowMajor3(
+    const SparserSE3SparseMatrix& L,
+    Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>& X) {
+    const int n = static_cast<int>(L.cols());
+    double* x_ptr = X.data();
+    for (int j = 0; j < n; ++j) {
+        double* xj = x_ptr + 3 * j;
+        SparserSE3SparseMatrix::InnerIterator it(L, j);
+        double diag = 0.0;
+        if (it && it.row() == j) {
+            diag = it.value();
+            ++it;
+        } else {
+            for (SparserSE3SparseMatrix::InnerIterator scan(L, j); scan; ++scan) {
+                if (scan.row() == j) {
+                    diag = scan.value();
+                    break;
+                }
+            }
+        }
+        const double inv_diag = 1.0 / diag;
+        const double xj0 = xj[0] * inv_diag;
+        const double xj1 = xj[1] * inv_diag;
+        const double xj2 = xj[2] * inv_diag;
+        xj[0] = xj0;
+        xj[1] = xj1;
+        xj[2] = xj2;
+
+        for (; it; ++it) {
+            const int i = it.row();
+            if (i == j) continue;
+            const double v = it.value();
+            double* xi = x_ptr + 3 * i;
+            xi[0] -= v * xj0;
+            xi[1] -= v * xj1;
+            xi[2] -= v * xj2;
+        }
+    }
+}
+
+inline void solveUpperScalarRowMajor3(
+    const SparserSE3SparseMatrix& L,
+    Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>& X) {
+    const int n = static_cast<int>(L.cols());
+    double* x_ptr = X.data();
+    for (int j = n - 1; j >= 0; --j) {
+        double* xj = x_ptr + 3 * j;
+        double s0 = xj[0];
+        double s1 = xj[1];
+        double s2 = xj[2];
+        double diag = 0.0;
+        SparserSE3SparseMatrix::InnerIterator it(L, j);
+        if (it && it.row() == j) {
+            diag = it.value();
+            ++it;
+        }
+        for (; it; ++it) {
+            const int i = it.row();
+            const double v = it.value();
+            if (i == j) {
+                diag = v;
+            } else {
+                const double* xi = x_ptr + 3 * i;
+                s0 -= v * xi[0];
+                s1 -= v * xi[1];
+                s2 -= v * xi[2];
+            }
+        }
+        const double inv_diag = 1.0 / diag;
+        xj[0] = s0 * inv_diag;
+        xj[1] = s1 * inv_diag;
+        xj[2] = s2 * inv_diag;
+    }
+}
+
+}  // namespace
+
 Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGrouped(
     const SparserSE3ReducedProblem& problem,
     const Eigen::VectorXd& v) {
+
+    using RowMatrix3 = Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>;
 
     validateReducedProblem(problem);
     validateRotationVector(problem, v, "row-grouped reduced normal operator");
@@ -369,52 +450,46 @@ Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGrouped(
             "SE3 reduced problem: inconsistent row-grouped operator dimensions.");
     }
 
-    // Reshape v (9N) -> V_bar (3N x 3) where row (3*i + c) holds [R_i(0,c), R_i(1,c), R_i(2,c)].
-    Eigen::Map<const Eigen::Matrix<double, 3, Eigen::Dynamic>> v_cols(v.data(), 3, n3);
-    const Eigen::Matrix<double, Eigen::Dynamic, 3> V_bar = v_cols.transpose();
+    // Zero-copy RowMajor views directly over v and out.
+    Eigen::Map<const RowMatrix3> V_bar(v.data(), n3, 3);
+    Eigen::VectorXd out(9 * n);
+    Eigen::Map<RowMatrix3> qcv_bar(out.data(), n3, 3);
 
     auto* prof = getActiveSparserSE3ProfileStats();
     using Clock = std::chrono::steady_clock;
 
     if (!prof) {
-        Eigen::Matrix<double, Eigen::Dynamic, 3> qcv_bar = problem.Qc_bar * V_bar;
+        qcv_bar.noalias() = problem.Qc_bar * V_bar;
         if (nfree > 0) {
-            const Eigen::Matrix<double, Eigen::Dynamic, 3> rhs_bar =
-                problem.B_bar.transpose() * V_bar;
+            RowMatrix3 rhs_bar(nfree, 3);
+            rhs_bar.noalias() = problem.B_bar.transpose() * V_bar;
 
-            Eigen::Matrix<double, Eigen::Dynamic, 3> work =
-                translation.permutationP * rhs_bar;
-            translation.L_scalar.triangularView<Eigen::Lower>().solveInPlace(work);
-            translation.L_scalar.transpose().triangularView<Eigen::Upper>().solveInPlace(work);
-            const Eigen::Matrix<double, Eigen::Dynamic, 3> z_bar =
-                translation.permutationP.transpose() * work;
+            RowMatrix3 work = translation.permutationP * rhs_bar;
+            solveLowerScalarRowMajor3(translation.L_scalar, work);
+            solveUpperScalarRowMajor3(translation.L_scalar, work);
+            const RowMatrix3 z_bar = translation.permutationP.transpose() * work;
 
             qcv_bar.noalias() -= problem.B_bar * z_bar;
         }
-        Eigen::VectorXd out(9 * n);
-        Eigen::Map<Eigen::Matrix<double, 3, Eigen::Dynamic>>(out.data(), 3, n3) =
-            qcv_bar.transpose();
         return out;
     }
 
     const auto t0 = Clock::now();
-    Eigen::Matrix<double, Eigen::Dynamic, 3> qcv_bar = problem.Qc_bar * V_bar;
+    qcv_bar.noalias() = problem.Qc_bar * V_bar;
     const auto t1 = Clock::now();
 
     ++prof->qcv_calls;
     prof->qcv_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
 
     if (nfree > 0) {
-        const Eigen::Matrix<double, Eigen::Dynamic, 3> rhs_bar =
-            problem.B_bar.transpose() * V_bar;
+        RowMatrix3 rhs_bar(nfree, 3);
+        rhs_bar.noalias() = problem.B_bar.transpose() * V_bar;
         const auto t2 = Clock::now();
 
-        Eigen::Matrix<double, Eigen::Dynamic, 3> work =
-            translation.permutationP * rhs_bar;
-        translation.L_scalar.triangularView<Eigen::Lower>().solveInPlace(work);
-        translation.L_scalar.transpose().triangularView<Eigen::Upper>().solveInPlace(work);
-        const Eigen::Matrix<double, Eigen::Dynamic, 3> z_bar =
-            translation.permutationP.transpose() * work;
+        RowMatrix3 work = translation.permutationP * rhs_bar;
+        solveLowerScalarRowMajor3(translation.L_scalar, work);
+        solveUpperScalarRowMajor3(translation.L_scalar, work);
+        const RowMatrix3 z_bar = translation.permutationP.transpose() * work;
         const auto t3 = Clock::now();
 
         qcv_bar.noalias() -= problem.B_bar * z_bar;
@@ -428,9 +503,6 @@ Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGrouped(
         prof->bz_us += std::chrono::duration<double, std::micro>(t4 - t3).count();
     }
 
-    Eigen::VectorXd out(9 * n);
-    Eigen::Map<Eigen::Matrix<double, 3, Eigen::Dynamic>>(out.data(), 3, n3) =
-        qcv_bar.transpose();
     return out;
 }
 

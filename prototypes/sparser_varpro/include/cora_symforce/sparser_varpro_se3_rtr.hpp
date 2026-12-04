@@ -42,6 +42,10 @@ struct SparserSE3RTROptions {
     bool use_row_grouped_operator = false;
     bool use_row_grouped_preconditioner = false;
 
+    // V1.3 adaptive Steihaug-Toint inexact-Newton forcing sequence.
+    bool use_adaptive_ptcg_forcing = false;
+    double forcing_max_tolerance = 0.5;
+
     /**
      * Fixed rotational gauge poses.
      *

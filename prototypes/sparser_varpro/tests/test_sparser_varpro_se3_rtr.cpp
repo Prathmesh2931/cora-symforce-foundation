@@ -534,6 +534,73 @@ void testInvalidGaugeAnchorRejected() {
     std::cout << "[PASS] Invalid rotational gauge validation\n";
 }
 
+
+void testV12ParityAndV13Convergence() {
+    using namespace cora_symforce;
+
+    auto rot = [](const Eigen::Vector3d& axis, double angle) {
+        return Eigen::AngleAxisd(angle, axis.normalized()).toRotationMatrix();
+    };
+
+    std::vector<Pose3State> poses(4);
+    poses[0] = {rot(Eigen::Vector3d::UnitZ(), 0.10), {0.0, 0.0, 0.0}};
+    poses[1] = {rot(Eigen::Vector3d::UnitX(), 0.32), {1.1, -0.2, 0.3}};
+    poses[2] = {rot(Eigen::Vector3d::UnitY(), -0.15), {2.0, 0.4, -0.5}};
+    poses[3] = {rot(Eigen::Vector3d(1, 2, 1), 0.48), {2.7, 1.0, 0.7}};
+
+    auto meas = [&](std::size_t i, std::size_t j, double ang,
+                    const Eigen::Vector3d& ax, const Eigen::Vector3d& t,
+                    double kappa, double tau) {
+        RelativePoseMeasurement3 m;
+        m.i = i; m.j = j; m.R = rot(ax, ang); m.t = t; m.kappa = kappa; m.tau = tau;
+        return m;
+    };
+
+    const std::vector<RelativePoseMeasurement3> measurements = {
+        meas(0, 1, 0.12, Eigen::Vector3d::UnitZ(), {0.9, 0.1, 0.2}, 2.5, 4.0),
+        meas(1, 2, -0.17, Eigen::Vector3d::UnitX(), {0.8, -0.3, 0.1}, 0.7, 3.2),
+        meas(2, 3, 0.21, Eigen::Vector3d::UnitY(), {1.0, 0.4, -0.2}, 1.2, 0.8),
+        meas(0, 3, -0.25, Eigen::Vector3d(1, 2, 1), {2.7, 1.0, 0.7}, 3.0, 2.0),
+        meas(0, 2, 0.05, Eigen::Vector3d(1, 1, 1), {2.0, 0.2, 0.8}, 0.5, 1.5)
+    };
+
+    const auto graph = assembleSparserSE3Graph(poses, measurements);
+    const auto trans = factorizeSparserSE3Translations(graph, measurements);
+    const auto reduced = buildSparserSE3ReducedProblem(graph, trans);
+    const Eigen::VectorXd R0 = packSparserSE3GraphRotations(poses);
+
+    SparserSE3RTROptions opts_v11;
+    opts_v11.use_regularized_cholesky_preconditioner = true;
+    opts_v11.preconditioner_max_condition_number = 1e6;
+    const auto res_v11 = optimizeSparserSE3RotationsRTR(reduced, R0, opts_v11);
+
+    SparserSE3RTROptions opts_v12 = opts_v11;
+    opts_v12.use_row_grouped_operator = true;
+    opts_v12.use_row_grouped_preconditioner = true;
+    const auto res_v12 = optimizeSparserSE3RotationsRTR(reduced, R0, opts_v12);
+
+    if (!res_v11.converged || !res_v12.converged ||
+        res_v11.iterations != res_v12.iterations ||
+        std::abs(res_v11.final_cost - res_v12.final_cost) > 1e-13 ||
+        (res_v11.rotations - res_v12.rotations).norm() > 1e-12) {
+        throw std::runtime_error("RTR V1.1 vs V1.2 RowMajor trajectory parity failed.");
+    }
+
+    SparserSE3RTROptions opts_v13 = opts_v12;
+    opts_v13.use_adaptive_ptcg_forcing = true;
+    opts_v13.forcing_max_tolerance = 0.5;
+    opts_v13.preconditioner_max_condition_number = 1e8;
+    const auto res_v13 = optimizeSparserSE3RotationsRTR(reduced, R0, opts_v13);
+
+    if (!res_v13.converged ||
+        std::abs(res_v13.final_cost - res_v11.final_cost) > 1e-12 ||
+        (res_v13.rotations - res_v11.rotations).norm() > 1e-7) {
+        throw std::runtime_error("RTR V1.3 adaptive forcing convergence/accuracy check failed.");
+    }
+
+    std::cout << "[PASS] End-to-end RTR V1.2 parity (< 1e-12) & V1.3 convergence\n";
+}
+
 }  // namespace
 
 int main() {
@@ -543,6 +610,8 @@ int main() {
         testHighPerturbationNegativeCurvatureAndRejection();
         testDisconnectedComponentGaugeRTR();
         testInvalidGaugeAnchorRejected();
+        testV12ParityAndV13Convergence();
+
 
         std::cout
             << "============================================\n"

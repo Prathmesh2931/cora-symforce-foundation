@@ -80,9 +80,11 @@ buildSparserSE3RegularizedCholeskyPreconditioner(
     double max_condition_number = 1e6);
 
 struct SparserSE3RowGroupedPreconditionerWorkspace {
-    Eigen::Matrix<double, Eigen::Dynamic, 3> padded_rhs_bar;
-    Eigen::Matrix<double, Eigen::Dynamic, 3> work_bar;
-    Eigen::Matrix<double, Eigen::Dynamic, 3> full_solution_bar;
+    using RowMatrix3 = Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>;
+
+    RowMatrix3 padded_rhs_bar;
+    RowMatrix3 work_bar;
+    RowMatrix3 full_solution_bar;
 
     void resize(int full_row_dimension) {
         if (full_row_dimension < 0) {
