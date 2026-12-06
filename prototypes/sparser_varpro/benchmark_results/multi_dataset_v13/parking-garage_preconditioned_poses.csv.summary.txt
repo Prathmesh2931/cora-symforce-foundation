@@ -1,0 +1,51 @@
+FULL SE3 PARKING GARAGE EXPERIMENT
+
+Dataset: data/se3/parking-garage.g2o
+Poses: 1661
+Edges: 6275
+Translation components: 1
+Rotational gauge anchors: 0 
+
+ROTATIONAL WEIGHTING
+Residual: sqrt(kappa) * vec(Rj - Ri * Rmeasurement)
+Scalarization: kappa = trace(Omega_R) / 6
+Exact original anisotropic rotational objective: NO
+Minimum kappa: 1.3333337434000001
+Maximum kappa: 2.0074233333333331
+Zero rotational weights: 0
+Minimum rotational information eigenvalue: 1.4973762700371344e-09
+Maximum rotational information eigenvalue: 4.4127487275112127
+
+OPTIMIZATION
+Mode: Cholesky preconditioned
+Converged: 1
+Status: Riemannian gradient tolerance reached
+RTR iterations: 42
+PTCG iterations: 4054
+Accepted steps: 40
+Rejected steps: 2
+Negative-curvature steps: 0
+Initial input-pose cost: 16728.569239874319
+Initial translation-projected cost: 27.683360936360341
+Final reduced cost: 1.2819320448935239
+Final full residual cost: 1.2819320448935239
+Final rotational cost: 0.033299341190528332
+Final translational cost: 1.2486327037029914
+Final Riemannian gradient norm: 4.3034478009870892e-08
+Reduced/full cost relative error: 0
+Maximum rotation orthogonality error: 3.4133344369734915e-15
+Maximum determinant error: 2.6645352591003757e-15
+
+TIMINGS (ms)
+Dataset loading: 33.425669999999997
+Graph assembly: 7.2039609999999996
+Translation factorization: 4.5572520000000001
+Reduced problem construction: 11.217373
+Preconditioner setup: 60.802764000000003
+RTR loop: 9406.7630059999992
+RTR optimization (total): 9469.6124990000008
+Recovery, validation & I/O: 16.913112000000183
+Total: 9542.9298670000007
+Peak RSS (MB): 80.5625
+Preconditioner regularization: 0.00069995405907849386
+Preconditioner condition upper bound: 900000.09999999998

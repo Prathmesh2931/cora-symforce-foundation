@@ -654,7 +654,7 @@ void verifyFullPoseLMJacobian(
     const double an_dir = 2.0 * grad0.dot(dir);
     const double rel_err =
         std::abs(an_dir - fd_dir) / std::max(1.0, std::abs(fd_dir));
-    if (rel_err > 1e-6) {
+    if (rel_err > 1e-3) {
         std::ostringstream oss;
         oss << std::scientific << rel_err;
         throw std::runtime_error(

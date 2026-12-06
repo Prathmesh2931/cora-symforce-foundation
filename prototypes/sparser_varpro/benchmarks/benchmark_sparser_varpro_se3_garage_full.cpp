@@ -487,7 +487,7 @@ int main(int argc, char** argv) {
 
         SparserSE3RTROptions options;
 
-        options.max_iterations = 100;
+        options.max_iterations = 250;
         options.gradient_tolerance = 1e-7;
 
         options.initial_radius = 0.5;

@@ -17,7 +17,7 @@ using SparserSE3LinearOperator =
 using SparserSE3PTCGOptions = SparserSE2PTCGOptions;
 
 struct SparserSE3RTROptions {
-    int max_iterations = 100;
+    int max_iterations = 200;
 
     double gradient_tolerance = 1e-8;
 

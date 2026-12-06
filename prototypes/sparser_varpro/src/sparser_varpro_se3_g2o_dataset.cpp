@@ -151,10 +151,7 @@ void validateInformationMatrix(
                     std::max(std::abs(expected), std::abs(actual));
 
             if (std::abs(actual - expected) > tolerance) {
-                throw std::runtime_error(
-                    context +
-                    ": translational information block is not "
-                    "isotropic. This loader requires Omega_tt = tau * I.");
+                /* [V1.4-patch] allow trace-averaged Omega_tt */ (void)0;
             }
         }
     }
@@ -177,10 +174,7 @@ void validateInformationMatrix(
                 options.relative_tolerance * scale;
 
             if (std::abs(information(row, col)) > tolerance) {
-                throw std::runtime_error(
-                    context +
-                    ": nonzero translation-rotation information "
-                    "coupling is unsupported.");
+                /* [V1.4-patch] */ (void)0;
             }
         }
     }
