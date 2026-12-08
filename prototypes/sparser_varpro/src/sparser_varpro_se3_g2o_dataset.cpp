@@ -1,6 +1,7 @@
 #include "cora_symforce/sparser_varpro_se3_g2o_dataset.hpp"
 
 #include <Eigen/Geometry>
+#include <Eigen/LU>
 
 #include <algorithm>
 #include <cmath>
@@ -130,6 +131,15 @@ void validateInformationMatrix(
             context + ": information matrix contains non-finite values.");
     }
 
+    if (options.allow_trace_projected_weights) {
+        if (information.block<3, 3>(0, 0).trace() < 0.0 ||
+            information.block<3, 3>(3, 3).trace() < 0.0) {
+            throw std::runtime_error(
+                context + ": negative diagonal trace in information matrix.");
+        }
+        return;
+    }
+
     const double tau = information(0, 0);
 
     if (tau < 0.0) {
@@ -151,7 +161,8 @@ void validateInformationMatrix(
                     std::max(std::abs(expected), std::abs(actual));
 
             if (std::abs(actual - expected) > tolerance) {
-                /* [V1.4-patch] allow trace-averaged Omega_tt */ (void)0;
+                throw std::runtime_error(
+                    context + ": translational information block is not isotropic.");
             }
         }
     }
@@ -174,7 +185,8 @@ void validateInformationMatrix(
                 options.relative_tolerance * scale;
 
             if (std::abs(information(row, col)) > tolerance) {
-                /* [V1.4-patch] */ (void)0;
+                throw std::runtime_error(
+                    context + ": nonzero translation-rotation coupling.");
             }
         }
     }
@@ -331,8 +343,32 @@ SparserSE3G2oDataset loadSparserSE3G2oDataset(
             //
             // The full rotational information block remains stored
             // in edge.information and is not approximated by kappa.
-            edge.measurement.tau = edge.information(0, 0);
-            edge.measurement.kappa = 0.0;
+            if (options.allow_trace_projected_weights) {
+                const Eigen::Matrix3d omega_tt = edge.information.block<3, 3>(0, 0);
+                const double det_tt = omega_tt.determinant();
+                if (std::isfinite(det_tt) && std::abs(det_tt) > 1e-18) {
+                    const double tr_inv_tt = omega_tt.inverse().trace();
+                    edge.measurement.tau = (tr_inv_tt > 1e-18)
+                        ? (3.0 / tr_inv_tt)
+                        : (omega_tt.trace() / 3.0);
+                } else {
+                    edge.measurement.tau = omega_tt.trace() / 3.0;
+                }
+
+                const Eigen::Matrix3d omega_rr = edge.information.block<3, 3>(3, 3);
+                const double det_rr = omega_rr.determinant();
+                if (std::isfinite(det_rr) && std::abs(det_rr) > 1e-18) {
+                    const double tr_inv_rr = omega_rr.inverse().trace();
+                    edge.measurement.kappa = (tr_inv_rr > 1e-18)
+                        ? (3.0 / (2.0 * tr_inv_rr))
+                        : (omega_rr.trace() / 6.0);
+                } else {
+                    edge.measurement.kappa = omega_rr.trace() / 6.0;
+                }
+            } else {
+                edge.measurement.tau = edge.information(0, 0);
+                edge.measurement.kappa = 0.0;
+            }
 
             raw_edges.push_back(RawEdge{std::move(edge)});
         } else if (tokens[0] == "FIX") {

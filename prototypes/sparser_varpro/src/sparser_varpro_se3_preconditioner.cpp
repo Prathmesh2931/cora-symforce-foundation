@@ -541,4 +541,150 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
     return result;
 }
 
+namespace {
+
+template <int D>
+using PrecondRowMatrix = Eigen::Matrix<double, Eigen::Dynamic, D, Eigen::RowMajor>;
+
+template <int D>
+inline void solveLowerRowMajorD(
+    const SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix& L,
+    PrecondRowMatrix<D>& X) {
+    const int n = static_cast<int>(L.cols());
+    double* x_ptr = X.data();
+    for (int j = 0; j < n; ++j) {
+        double* xj = x_ptr + D * j;
+        SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix::InnerIterator it(L, j);
+        double diag = 0.0;
+        if (it && it.row() == j) {
+            diag = it.value();
+            ++it;
+        } else {
+            for (SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix::InnerIterator scan(L, j); scan; ++scan) {
+                if (scan.row() == j) {
+                    diag = scan.value();
+                    break;
+                }
+            }
+        }
+        const double inv_diag = 1.0 / diag;
+        for (int d = 0; d < D; ++d) {
+            xj[d] *= inv_diag;
+        }
+        for (; it; ++it) {
+            const int i = it.row();
+            if (i == j) continue;
+            const double v = it.value();
+            double* xi = x_ptr + D * i;
+            for (int d = 0; d < D; ++d) {
+                xi[d] -= v * xj[d];
+            }
+        }
+    }
+}
+
+template <int D>
+inline void solveUpperFromLowerTransposeRowMajorD(
+    const SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix& L,
+    PrecondRowMatrix<D>& X) {
+    const int n = static_cast<int>(L.cols());
+    double* x_ptr = X.data();
+    for (int j = n - 1; j >= 0; --j) {
+        double* xj = x_ptr + D * j;
+        double s[D];
+        for (int d = 0; d < D; ++d) {
+            s[d] = xj[d];
+        }
+        double diag = 0.0;
+        SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix::InnerIterator it(L, j);
+        if (it && it.row() == j) {
+            diag = it.value();
+            ++it;
+        }
+        for (; it; ++it) {
+            const int i = it.row();
+            const double v = it.value();
+            if (i == j) {
+                diag = v;
+            } else {
+                const double* xi = x_ptr + D * i;
+                for (int d = 0; d < D; ++d) {
+                    s[d] -= v * xi[d];
+                }
+            }
+        }
+        const double inv_diag = 1.0 / diag;
+        for (int d = 0; d < D; ++d) {
+            xj[d] = s[d] * inv_diag;
+        }
+    }
+}
+
+template <int D>
+Eigen::VectorXd applyRowGroupedRankDImpl(
+    const SparserSE3RowGroupedCholeskyPreconditioner& precond,
+    const Eigen::VectorXd& rhs,
+    PrecondRowMatrix<D>& padded_rhs_bar,
+    PrecondRowMatrix<D>& work_bar,
+    PrecondRowMatrix<D>& full_solution_bar) {
+    const int nc = precond.constrained_row_dimension;
+    const int nfull = precond.full_row_dimension;
+    const int nposes = precond.num_poses;
+
+    if (rhs.size() != D * nc || !rhs.allFinite()) {
+        throw std::invalid_argument(
+            "SE3 row-grouped preconditioner RankD: invalid RHS.");
+    }
+    if (nposes <= 0 || nc != 3 * nposes || nfull != 4 * nposes ||
+        precond.L_bar.rows() != nfull || precond.permutation_bar.size() != nfull) {
+        throw std::logic_error(
+            "SE3 row-grouped preconditioner RankD: uninitialized factor.");
+    }
+
+    padded_rhs_bar.resize(nfull, D);
+    padded_rhs_bar.topRows(nc) =
+        Eigen::Map<const PrecondRowMatrix<D>>(rhs.data(), nc, D);
+    padded_rhs_bar.bottomRows(nposes).setZero();
+
+    work_bar = precond.permutation_bar * padded_rhs_bar;
+    solveLowerRowMajorD<D>(precond.L_bar, work_bar);
+    solveUpperFromLowerTransposeRowMajorD<D>(precond.L_bar, work_bar);
+    full_solution_bar = precond.permutation_bar.transpose() * work_bar;
+
+    if (!full_solution_bar.allFinite()) {
+        throw std::runtime_error(
+            "SE3 row-grouped preconditioner RankD: non-finite solution.");
+    }
+
+    Eigen::VectorXd out(D * nc);
+    Eigen::Map<PrecondRowMatrix<D>>(out.data(), nc, D) =
+        full_solution_bar.topRows(nc);
+    return out;
+}
+
+}  // namespace
+
+Eigen::VectorXd SparserSE3RowGroupedCholeskyPreconditioner::applyRankD(
+    const Eigen::VectorXd& rhs,
+    SparserSE3RowGroupedPreconditionerWorkspace& workspace,
+    int stiefel_rank) const {
+    if (stiefel_rank == 3) {
+        return apply(rhs, workspace);
+    } else if (stiefel_rank == 4) {
+        return applyRowGroupedRankDImpl<4>(
+            *this, rhs,
+            workspace.padded_rhs_bar4,
+            workspace.work_bar4,
+            workspace.full_solution_bar4);
+    } else if (stiefel_rank == 5) {
+        return applyRowGroupedRankDImpl<5>(
+            *this, rhs,
+            workspace.padded_rhs_bar5,
+            workspace.work_bar5,
+            workspace.full_solution_bar5);
+    }
+    throw std::invalid_argument(
+        "SE3 row-grouped preconditioner RankD: stiefel_rank must be 3, 4, or 5.");
+}
+
 }  // namespace cora_symforce

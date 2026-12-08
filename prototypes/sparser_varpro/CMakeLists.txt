@@ -177,6 +177,22 @@ if(BUILD_TESTING)
     )
 
     add_executable(
+        test_sparser_varpro_se3_rank_d
+        tests/test_sparser_varpro_se3_rank_d.cpp
+    )
+
+    target_link_libraries(
+        test_sparser_varpro_se3_rank_d
+        PRIVATE sparser_varpro_se3_coefficients
+    )
+
+    add_test(
+        NAME sparser_varpro_se3_rank_d
+        COMMAND test_sparser_varpro_se3_rank_d
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../data/se3/parking-garage.g2o"
+    )
+
+    add_executable(
         benchmark_sparser_varpro_se3_garage
         benchmarks/benchmark_sparser_varpro_se3_garage.cpp
     )
@@ -227,4 +243,22 @@ if(BUILD_TESTING)
             BUILD_RPATH "/home/prathmesh2931/cora/build/lib"
     )
 
+endif()
+
+add_executable(
+    benchmark_sparser_varpro_se3_v14
+    benchmarks/benchmark_sparser_varpro_se3_v14.cpp
+)
+
+target_link_libraries(
+    benchmark_sparser_varpro_se3_v14
+    PRIVATE sparser_varpro_se3_coefficients
+)
+
+add_executable(benchmark_v14_rank_and_baselines
+    benchmarks/benchmark_v14_rank_and_baselines.cpp
+)
+target_link_libraries(benchmark_v14_rank_and_baselines PRIVATE Eigen3::Eigen)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(benchmark_v14_rank_and_baselines PRIVATE OpenMP::OpenMP_CXX)
 endif()

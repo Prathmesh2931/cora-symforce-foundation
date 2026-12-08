@@ -95,6 +95,31 @@ struct SparserSE3RowGroupedPreconditionerWorkspace {
         work_bar.resize(full_row_dimension, 3);
         full_solution_bar.resize(full_row_dimension, 3);
     }
+
+    using RowMatrix4 = Eigen::Matrix<double, Eigen::Dynamic, 4, Eigen::RowMajor>;
+    using RowMatrix5 = Eigen::Matrix<double, Eigen::Dynamic, 5, Eigen::RowMajor>;
+
+    RowMatrix4 padded_rhs_bar4;
+    RowMatrix4 work_bar4;
+    RowMatrix4 full_solution_bar4;
+
+    RowMatrix5 padded_rhs_bar5;
+    RowMatrix5 work_bar5;
+    RowMatrix5 full_solution_bar5;
+
+    void resizeRankD(int full_row_dim, int stiefel_rank) {
+        if (stiefel_rank == 3) {
+            resize(full_row_dim);
+        } else if (stiefel_rank == 4) {
+            padded_rhs_bar4.resize(full_row_dim, 4);
+            work_bar4.resize(full_row_dim, 4);
+            full_solution_bar4.resize(full_row_dim, 4);
+        } else if (stiefel_rank == 5) {
+            padded_rhs_bar5.resize(full_row_dim, 5);
+            work_bar5.resize(full_row_dim, 5);
+            full_solution_bar5.resize(full_row_dim, 5);
+        }
+    }
 };
 
 /**
@@ -126,6 +151,11 @@ struct SparserSE3RowGroupedCholeskyPreconditioner {
     Eigen::VectorXd apply(
         const Eigen::VectorXd& rhs,
         SparserSE3RowGroupedPreconditionerWorkspace& workspace) const;
+
+    Eigen::VectorXd applyRankD(
+        const Eigen::VectorXd& rhs,
+        SparserSE3RowGroupedPreconditionerWorkspace& workspace,
+        int stiefel_rank) const;
 };
 
 SparserSE3RowGroupedCholeskyPreconditioner

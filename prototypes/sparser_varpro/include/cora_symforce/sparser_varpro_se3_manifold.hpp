@@ -97,4 +97,43 @@ double sparserSE3TangentInnerProduct(
 double sparserSE3TangentNorm(
     const Eigen::VectorXd& eta);
 
+// ============================================================================
+// Stiefel Rank-D Manifold Geometry: St(3, D)^N for D in {3, 4, 5}
+// Storage layout: flat vector of size 3 * D * N, viewed as (3N x D) RowMajor,
+// where pose i occupies a 3 x D RowMajor block Yi with Yi * Yi^T = I_3.
+// ============================================================================
+
+Eigen::VectorXd projectSparserSE3StiefelAmbientToTangent(
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& ambient_vector,
+    int stiefel_rank);
+
+Eigen::VectorXd applySparserSE3StiefelRiemannianHessian(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& eta,
+    const Eigen::VectorXd& euclidean_gradient,
+    int stiefel_rank,
+    bool use_row_grouped_operator = true);
+
+Eigen::VectorXd retractSparserSE3StiefelPolar(
+    const Eigen::VectorXd& Xc,
+    const Eigen::VectorXd& eta,
+    int stiefel_rank,
+    double step = 1.0);
+
+double sparserSE3StiefelTangentNorm(
+    const Eigen::VectorXd& eta,
+    int stiefel_rank);
+
+Eigen::VectorXd sampleRandomSparserSE3Stiefel(
+    int num_poses,
+    int stiefel_rank,
+    unsigned int seed = 42,
+    bool fix_first_pose = true);
+
+Eigen::VectorXd roundSparserSE3StiefelToSO3(
+    const Eigen::VectorXd& Xc_stiefel,
+    int stiefel_rank);
+
 }  // namespace cora_symforce

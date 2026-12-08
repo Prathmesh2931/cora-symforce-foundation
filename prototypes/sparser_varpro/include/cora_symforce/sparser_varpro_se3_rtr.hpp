@@ -64,6 +64,7 @@ struct SparserSE3RTROptions {
      * Output is projected onto the current tangent space.
      */
     SparserSE3LinearOperator preconditioner;
+    int stiefel_rank = 3;
 };
 
 struct SparserSE3RTRResult {

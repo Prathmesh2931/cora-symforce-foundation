@@ -170,4 +170,29 @@ struct SparserSE3ProfileStats {
 void setActiveSparserSE3ProfileStats(SparserSE3ProfileStats* stats);
 SparserSE3ProfileStats* getActiveSparserSE3ProfileStats();
 
+// ============================================================================
+// Stiefel Rank-D Reduced Operators (D in {3, 4, 5})
+// Input/output layout: flat vector of size 3 * D * N viewed as (3N x D) RowMajor.
+// ============================================================================
+
+Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGroupedRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v,
+    int stiefel_rank);
+
+double evaluateSparserSE3ReducedSquaredCostRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    int stiefel_rank);
+
+Eigen::VectorXd evaluateSparserSE3ReducedGradientRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    int stiefel_rank);
+
+Eigen::VectorXd applySparserSE3ReducedHessianRowGroupedRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v,
+    int stiefel_rank);
+
 }  // namespace cora_symforce

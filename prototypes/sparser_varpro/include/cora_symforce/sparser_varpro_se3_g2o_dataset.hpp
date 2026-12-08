@@ -79,6 +79,7 @@ struct SparserSE3G2oDataset {
 struct SparserSE3G2oLoadOptions {
     double relative_tolerance = 1e-10;
     double absolute_tolerance = 1e-12;
+    bool allow_trace_projected_weights = false;
 };
 
 /**

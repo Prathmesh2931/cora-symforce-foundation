@@ -598,4 +598,184 @@ Eigen::VectorXd recoverSparserSE3AnchorFixedTranslations(
     return Xf;
 }
 
+namespace {
+
+template <int D>
+using ReducedRowMatrix = Eigen::Matrix<double, Eigen::Dynamic, D, Eigen::RowMajor>;
+
+template <int D>
+inline void solveLowerScalarRowMajorD(
+    const SparserSE3SparseMatrix& L,
+    ReducedRowMatrix<D>& X) {
+    const int n = static_cast<int>(L.cols());
+    double* x_ptr = X.data();
+    for (int j = 0; j < n; ++j) {
+        double* xj = x_ptr + D * j;
+        SparserSE3SparseMatrix::InnerIterator it(L, j);
+        double diag = 0.0;
+        if (it && it.row() == j) {
+            diag = it.value();
+            ++it;
+        } else {
+            for (SparserSE3SparseMatrix::InnerIterator scan(L, j); scan; ++scan) {
+                if (scan.row() == j) {
+                    diag = scan.value();
+                    break;
+                }
+            }
+        }
+        const double inv_diag = 1.0 / diag;
+        for (int d = 0; d < D; ++d) {
+            xj[d] *= inv_diag;
+        }
+        for (; it; ++it) {
+            const int i = it.row();
+            if (i == j) continue;
+            const double v = it.value();
+            double* xi = x_ptr + D * i;
+            for (int d = 0; d < D; ++d) {
+                xi[d] -= v * xj[d];
+            }
+        }
+    }
+}
+
+template <int D>
+inline void solveUpperScalarRowMajorD(
+    const SparserSE3SparseMatrix& L,
+    ReducedRowMatrix<D>& X) {
+    const int n = static_cast<int>(L.cols());
+    double* x_ptr = X.data();
+    for (int j = n - 1; j >= 0; --j) {
+        double* xj = x_ptr + D * j;
+        double s[D];
+        for (int d = 0; d < D; ++d) {
+            s[d] = xj[d];
+        }
+        double diag = 0.0;
+        SparserSE3SparseMatrix::InnerIterator it(L, j);
+        if (it && it.row() == j) {
+            diag = it.value();
+            ++it;
+        }
+        for (; it; ++it) {
+            const int i = it.row();
+            const double v = it.value();
+            if (i == j) {
+                diag = v;
+            } else {
+                const double* xi = x_ptr + D * i;
+                for (int d = 0; d < D; ++d) {
+                    s[d] -= v * xi[d];
+                }
+            }
+        }
+        const double inv_diag = 1.0 / diag;
+        for (int d = 0; d < D; ++d) {
+            xj[d] = s[d] * inv_diag;
+        }
+    }
+}
+
+template <int D>
+Eigen::VectorXd applyNormalOperatorRowGroupedImpl(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v) {
+    const int n = problem.translation.num_poses;
+    const int n3 = 3 * n;
+    const int nfree = problem.translation.num_free_translation_poses;
+
+    Eigen::Map<const ReducedRowMatrix<D>> V_mat(v.data(), n3, D);
+
+    auto* prof = getActiveSparserSE3ProfileStats();
+    using Clock = std::chrono::steady_clock;
+
+    const auto t0 = Clock::now();
+    ReducedRowMatrix<D> out_mat = problem.Qc_bar * V_mat;
+    const auto t1 = Clock::now();
+
+    if (nfree > 0) {
+        const ReducedRowMatrix<D> rhs = problem.B_bar.transpose() * V_mat;
+        const auto t2 = Clock::now();
+
+        ReducedRowMatrix<D> work = problem.translation.permutationP * rhs;
+        solveLowerScalarRowMajorD<D>(problem.translation.L_scalar, work);
+        solveUpperScalarRowMajorD<D>(problem.translation.L_scalar, work);
+        const ReducedRowMatrix<D> z = problem.translation.permutationP.transpose() * work;
+        const auto t3 = Clock::now();
+
+        out_mat.noalias() -= problem.B_bar * z;
+        const auto t4 = Clock::now();
+
+        if (prof) {
+            ++prof->qcv_calls;
+            prof->qcv_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            ++prof->btv_calls;
+            prof->btv_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
+            ++prof->trans_solve_calls;
+            prof->trans_solve_us += std::chrono::duration<double, std::micro>(t3 - t2).count();
+            ++prof->bz_calls;
+            prof->bz_us += std::chrono::duration<double, std::micro>(t4 - t3).count();
+        }
+    }
+
+    Eigen::VectorXd out(n3 * D);
+    Eigen::Map<ReducedRowMatrix<D>>(out.data(), n3, D) = out_mat;
+    return out;
+}
+
+}  // namespace
+
+Eigen::VectorXd applySparserSE3ReducedNormalOperatorRowGroupedRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v,
+    int stiefel_rank) {
+    validateReducedProblem(problem);
+    if (stiefel_rank < 3 || stiefel_rank > 5) {
+        throw std::invalid_argument(
+            "SE3 reduced normal operator RankD: stiefel_rank must be 3, 4, or 5.");
+    }
+    const Eigen::Index expected =
+        3 * static_cast<Eigen::Index>(stiefel_rank) * problem.translation.num_poses;
+    if (v.size() != expected || !v.allFinite()) {
+        throw std::invalid_argument(
+            "SE3 reduced normal operator RankD: invalid input vector.");
+    }
+    if (stiefel_rank == 3) {
+        return applyNormalOperatorRowGroupedImpl<3>(problem, v);
+    } else if (stiefel_rank == 4) {
+        return applyNormalOperatorRowGroupedImpl<4>(problem, v);
+    }
+    return applyNormalOperatorRowGroupedImpl<5>(problem, v);
+}
+
+double evaluateSparserSE3ReducedSquaredCostRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    int stiefel_rank) {
+    const Eigen::VectorXd qsx =
+        applySparserSE3ReducedNormalOperatorRowGroupedRankD(problem, Xc, stiefel_rank);
+    const double cost = Xc.dot(qsx);
+    if (!std::isfinite(cost)) {
+        throw std::runtime_error("SE3 reduced cost RankD: non-finite objective.");
+    }
+    return cost;
+}
+
+Eigen::VectorXd evaluateSparserSE3ReducedGradientRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc,
+    int stiefel_rank) {
+    return 2.0 * applySparserSE3ReducedNormalOperatorRowGroupedRankD(
+                     problem, Xc, stiefel_rank);
+}
+
+Eigen::VectorXd applySparserSE3ReducedHessianRowGroupedRankD(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& v,
+    int stiefel_rank) {
+    return 2.0 * applySparserSE3ReducedNormalOperatorRowGroupedRankD(
+                     problem, v, stiefel_rank);
+}
+
 }  // namespace cora_symforce

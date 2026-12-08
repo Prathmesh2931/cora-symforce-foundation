@@ -66,6 +66,11 @@ void validateAnchors(
 }
 
 void validateOptions(const SparserSE3RTROptions& o) {
+    if (o.stiefel_rank < 3 || o.stiefel_rank > 5) {
+        throw std::invalid_argument(
+            "SE3 RTR: stiefel_rank must be 3, 4, or 5.");
+    }
+
     if (o.max_iterations <= 0) {
         throw std::invalid_argument(
             "SE3 RTR: max_iterations must be positive.");
@@ -105,6 +110,321 @@ void validateOptions(const SparserSE3RTROptions& o) {
     }
 }
 
+
+void applyStiefelRotationGauge(
+    Eigen::VectorXd& vector,
+    const std::vector<int>& anchors,
+    int stiefel_rank) {
+    const Eigen::Index stride = 3 * static_cast<Eigen::Index>(stiefel_rank);
+    for (const int pose : anchors) {
+        vector.segment(stride * pose, stride).setZero();
+    }
+}
+
+SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& initial_rotations,
+    const SparserSE3RTROptions& options) {
+
+    const int D = options.stiefel_rank;
+    const Eigen::Index expected_size =
+        3 * static_cast<Eigen::Index>(D) * problem.translation.num_poses;
+
+    if (initial_rotations.size() != expected_size ||
+        initial_rotations.size() == 0 ||
+        !initial_rotations.allFinite()) {
+        throw std::invalid_argument(
+            "SE3 Stiefel RTR: invalid initial rotation vector.");
+    }
+
+    if (!options.use_row_grouped_operator) {
+        throw std::invalid_argument(
+            "SE3 Stiefel RTR: requires use_row_grouped_operator = true.");
+    }
+
+    if (options.use_regularized_cholesky_preconditioner &&
+        options.preconditioner) {
+        throw std::invalid_argument(
+            "SE3 Stiefel RTR: choose either built-in Cholesky or custom callback.");
+    }
+
+    if (options.use_regularized_cholesky_preconditioner &&
+        !options.use_row_grouped_preconditioner) {
+        throw std::invalid_argument(
+            "SE3 Stiefel RTR: requires use_row_grouped_preconditioner = true.");
+    }
+
+    SparserSE3RTRResult result;
+    result.rotations = initial_rotations;
+
+    SparserSE3RowGroupedCholeskyPreconditioner row_grouped_preconditioner;
+    SparserSE3RowGroupedPreconditionerWorkspace row_grouped_workspace;
+
+    if (options.use_regularized_cholesky_preconditioner) {
+        const auto precond_start = std::chrono::steady_clock::now();
+        row_grouped_preconditioner =
+            buildSparserSE3RowGroupedCholeskyPreconditioner(
+                problem,
+                options.preconditioner_max_condition_number);
+        row_grouped_workspace.resizeRankD(
+            row_grouped_preconditioner.full_row_dimension, D);
+        const auto precond_stop = std::chrono::steady_clock::now();
+
+        result.preconditioner_setup_ms =
+            std::chrono::duration<double, std::milli>(
+                precond_stop - precond_start).count();
+        result.preconditioner_regularization =
+            row_grouped_preconditioner.regularization;
+        result.preconditioner_condition_number_upper_bound =
+            row_grouped_preconditioner.condition_number_upper_bound;
+    }
+
+    double cost = evaluateSparserSE3ReducedSquaredCostRankD(
+        problem, result.rotations, D);
+
+    Eigen::VectorXd euclidean_gradient =
+        evaluateSparserSE3ReducedGradientRankD(
+            problem, result.rotations, D);
+
+    Eigen::VectorXd gradient =
+        projectSparserSE3StiefelAmbientToTangent(
+            result.rotations, euclidean_gradient, D);
+    applyStiefelRotationGauge(gradient, options.fixed_rotation_poses, D);
+
+    double radius = options.initial_radius;
+    result.initial_cost = cost;
+    result.final_cost = cost;
+    result.final_radius = radius;
+    result.cost_history.push_back(cost);
+
+    const auto rtr_loop_start = std::chrono::steady_clock::now();
+
+    for (int iteration = 0; iteration < options.max_iterations; ++iteration) {
+        const double gradient_norm = sparserSE3StiefelTangentNorm(gradient, D);
+        result.gradient_norm = gradient_norm;
+        result.gradient_norm_history.push_back(gradient_norm);
+        result.radius_history.push_back(radius);
+
+        if (gradient_norm <= options.gradient_tolerance) {
+            result.converged = true;
+            result.status = "Riemannian gradient tolerance reached";
+            break;
+        }
+        if (radius <= options.minimum_radius) {
+            result.status = "Minimum trust-region radius reached";
+            break;
+        }
+
+        const Eigen::VectorXd current_rotations = result.rotations;
+
+        SparserSE3LinearOperator hessian_operator =
+            [&problem, &current_rotations, &euclidean_gradient, &options, D](
+                const Eigen::VectorXd& input) {
+                auto* prof = getActiveSparserSE3ProfileStats();
+                const auto t0 = std::chrono::steady_clock::now();
+
+                Eigen::VectorXd tangent =
+                    projectSparserSE3StiefelAmbientToTangent(
+                        current_rotations, input, D);
+                applyStiefelRotationGauge(tangent, options.fixed_rotation_poses, D);
+
+                Eigen::VectorXd output =
+                    applySparserSE3StiefelRiemannianHessian(
+                        problem, current_rotations, tangent,
+                        euclidean_gradient, D, true);
+                applyStiefelRotationGauge(output, options.fixed_rotation_poses, D);
+
+                if (prof) {
+                    const auto t1 = std::chrono::steady_clock::now();
+                    ++prof->hessian_op_calls;
+                    prof->hessian_op_total_us +=
+                        std::chrono::duration<double, std::micro>(t1 - t0).count();
+                }
+                return output;
+            };
+
+        SparserSE3LinearOperator tangent_preconditioner;
+        if (options.use_regularized_cholesky_preconditioner) {
+            tangent_preconditioner =
+                [&row_grouped_preconditioner,
+                 &row_grouped_workspace,
+                 &current_rotations,
+                 &options,
+                 D](const Eigen::VectorXd& input) {
+                    auto* prof = getActiveSparserSE3ProfileStats();
+                    const auto t0 = std::chrono::steady_clock::now();
+
+                    const Eigen::VectorXd ambient =
+                        row_grouped_preconditioner.applyRankD(
+                            input, row_grouped_workspace, D);
+
+                    const auto t1 = std::chrono::steady_clock::now();
+
+                    Eigen::VectorXd tangent =
+                        projectSparserSE3StiefelAmbientToTangent(
+                            current_rotations, ambient, D);
+                    applyStiefelRotationGauge(tangent, options.fixed_rotation_poses, D);
+
+                    if (prof) {
+                        const auto t2 = std::chrono::steady_clock::now();
+                        ++prof->precond_apply_calls;
+                        prof->precond_solve_us +=
+                            std::chrono::duration<double, std::micro>(t1 - t0).count();
+                        prof->precond_proj_us +=
+                            std::chrono::duration<double, std::micro>(t2 - t1).count();
+                    }
+                    return tangent;
+                };
+        } else if (options.preconditioner) {
+            tangent_preconditioner =
+                [&options, &current_rotations, D](const Eigen::VectorXd& input) {
+                    Eigen::VectorXd ambient = options.preconditioner(input);
+                    Eigen::VectorXd tangent =
+                        projectSparserSE3StiefelAmbientToTangent(
+                            current_rotations, ambient, D);
+                    applyStiefelRotationGauge(tangent, options.fixed_rotation_poses, D);
+                    return tangent;
+                };
+        }
+
+        SparserSE3PTCGOptions step_ptcg_options = options.ptcg_options;
+        if (options.use_adaptive_ptcg_forcing) {
+            const double forcing_tol = std::min(
+                options.forcing_max_tolerance,
+                std::sqrt(std::max(0.0, gradient_norm)));
+            step_ptcg_options.relative_tolerance = std::max(
+                options.ptcg_options.relative_tolerance,
+                forcing_tol);
+        }
+
+        const SparserSE2PTCGResult subproblem =
+            solveSparserSE2PTCG(
+                gradient,
+                hessian_operator,
+                tangent_preconditioner,
+                radius,
+                step_ptcg_options);
+
+        result.total_ptcg_iterations += subproblem.iterations;
+        if (subproblem.negative_curvature) {
+            ++result.negative_curvature_steps;
+        }
+
+        if (auto* prof = getActiveSparserSE3ProfileStats()) {
+            ++prof->ptcg_subproblems;
+            prof->ptcg_total_iters += static_cast<std::uint64_t>(subproblem.iterations);
+            if (subproblem.converged) {
+                ++prof->ptcg_exit_converged;
+            } else if (subproblem.reached_boundary && subproblem.negative_curvature) {
+                ++prof->ptcg_exit_neg_curv;
+            } else if (subproblem.reached_boundary) {
+                ++prof->ptcg_exit_tr_boundary;
+            } else if (subproblem.hit_iteration_limit) {
+                ++prof->ptcg_exit_max_iters;
+            } else {
+                ++prof->ptcg_exit_other;
+            }
+        }
+
+        Eigen::VectorXd step = subproblem.step;
+        applyStiefelRotationGauge(step, options.fixed_rotation_poses, D);
+
+        const double step_norm = step.norm();
+        if (step_norm <= std::numeric_limits<double>::epsilon() *
+                             std::max(1.0, current_rotations.norm())) {
+            result.status = "pTCG returned a numerically zero step";
+            break;
+        }
+
+        const Eigen::VectorXd candidate_rotations =
+            retractSparserSE3StiefelPolar(current_rotations, step, D, 1.0);
+
+        // Cancellation-free actual reduction:
+        // f(X) - f(X_cand) = -(X_cand - X)^T Qs (X + X_cand).
+        const Eigen::VectorXd delta_rotations =
+            candidate_rotations - current_rotations;
+        const Eigen::VectorXd sum_rotations =
+            candidate_rotations + current_rotations;
+        const Eigen::VectorXd qs_sum =
+            applySparserSE3ReducedNormalOperatorRowGroupedRankD(
+                problem, sum_rotations, D);
+
+        const double actual_reduction = -delta_rotations.dot(qs_sum);
+        const double candidate_cost = std::max(0.0, cost - actual_reduction);
+        const double predicted_reduction = subproblem.predicted_reduction;
+
+        double ratio = -std::numeric_limits<double>::infinity();
+        if (predicted_reduction > 0.0 &&
+            std::isfinite(predicted_reduction) &&
+            std::isfinite(actual_reduction)) {
+            ratio = actual_reduction / predicted_reduction;
+        }
+
+        result.actual_reduction_history.push_back(actual_reduction);
+        result.predicted_reduction_history.push_back(predicted_reduction);
+        result.acceptance_ratio_history.push_back(ratio);
+        result.final_acceptance_ratio = ratio;
+
+        const double old_radius = radius;
+        if (ratio < options.shrink_threshold) {
+            radius = std::max(options.minimum_radius, options.shrink_factor * radius);
+        } else if (ratio > options.expansion_threshold && step_norm >= 0.8 * old_radius) {
+            radius = std::min(options.maximum_radius, options.expansion_factor * radius);
+        }
+
+        if (ratio > options.acceptance_threshold &&
+            actual_reduction > 0.0 &&
+            std::isfinite(candidate_cost)) {
+            result.rotations = candidate_rotations;
+            cost = candidate_cost;
+            ++result.accepted_steps;
+
+            euclidean_gradient =
+                evaluateSparserSE3ReducedGradientRankD(
+                    problem, result.rotations, D);
+            gradient =
+                projectSparserSE3StiefelAmbientToTangent(
+                    result.rotations, euclidean_gradient, D);
+            applyStiefelRotationGauge(gradient, options.fixed_rotation_poses, D);
+        } else {
+            ++result.rejected_steps;
+        }
+
+        result.iterations = iteration + 1;
+        result.final_cost = cost;
+        result.final_radius = radius;
+        result.cost_history.push_back(cost);
+
+        if (radius <= options.minimum_radius) {
+            result.status = "Minimum trust-region radius reached";
+            break;
+        }
+    }
+
+    const auto rtr_loop_stop = std::chrono::steady_clock::now();
+    result.rtr_loop_ms =
+        std::chrono::duration<double, std::milli>(
+            rtr_loop_stop - rtr_loop_start).count();
+
+    gradient = projectSparserSE3StiefelAmbientToTangent(
+        result.rotations, euclidean_gradient, D);
+    applyStiefelRotationGauge(gradient, options.fixed_rotation_poses, D);
+
+    result.final_cost = evaluateSparserSE3ReducedSquaredCostRankD(
+        problem, result.rotations, D);
+    result.gradient_norm = sparserSE3StiefelTangentNorm(gradient, D);
+    result.final_radius = radius;
+
+    if (result.gradient_norm <= options.gradient_tolerance) {
+        result.converged = true;
+        result.status = "Riemannian gradient tolerance reached";
+    } else if (result.status.empty()) {
+        result.status = "Maximum RTR iterations reached";
+    }
+
+    return result;
+}
+
 }  // namespace
 
 
@@ -115,6 +435,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
     validateOptions(options);
     validateAnchors(problem, options.fixed_rotation_poses);
+
+    if (options.stiefel_rank > 3) {
+        return optimizeSparserSE3StiefelRTR(problem, initial_rotations, options);
+    }
 
     if (initial_rotations.size() !=
             problem.num_rotation_variables ||
