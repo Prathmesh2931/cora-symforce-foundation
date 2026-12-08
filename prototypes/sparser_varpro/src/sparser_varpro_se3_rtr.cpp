@@ -71,6 +71,12 @@ void validateOptions(const SparserSE3RTROptions& o) {
             "SE3 RTR: stiefel_rank must be 3, 4, or 5.");
     }
 
+    if (o.relative_gradient_tolerance < 0.0 ||
+        !std::isfinite(o.relative_gradient_tolerance)) {
+        throw std::invalid_argument(
+            "SE3 RTR: relative_gradient_tolerance must be non-negative and finite.");
+    }
+
     if (o.max_iterations <= 0) {
         throw std::invalid_argument(
             "SE3 RTR: max_iterations must be positive.");
@@ -205,7 +211,10 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
         result.gradient_norm_history.push_back(gradient_norm);
         result.radius_history.push_back(radius);
 
-        if (gradient_norm <= options.gradient_tolerance) {
+        const double effective_grad_tol = std::max(
+            options.gradient_tolerance,
+            options.relative_gradient_tolerance * std::max(1.0, cost));
+        if (gradient_norm <= effective_grad_tol) {
             result.converged = true;
             result.status = "Riemannian gradient tolerance reached";
             break;
@@ -415,7 +424,10 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
     result.gradient_norm = sparserSE3StiefelTangentNorm(gradient, D);
     result.final_radius = radius;
 
-    if (result.gradient_norm <= options.gradient_tolerance) {
+    const double final_grad_tol = std::max(
+        options.gradient_tolerance,
+        options.relative_gradient_tolerance * std::max(1.0, result.final_cost));
+    if (result.gradient_norm <= final_grad_tol) {
         result.converged = true;
         result.status = "Riemannian gradient tolerance reached";
     } else if (result.status.empty()) {
@@ -564,7 +576,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
         result.gradient_norm_history.push_back(gradient_norm);
         result.radius_history.push_back(radius);
 
-        if (gradient_norm <= options.gradient_tolerance) {
+        const double effective_grad_tol = std::max(
+            options.gradient_tolerance,
+            options.relative_gradient_tolerance * std::max(1.0, cost));
+        if (gradient_norm <= effective_grad_tol) {
             result.converged = true;
             result.status =
                 "Riemannian gradient tolerance reached";
@@ -856,7 +871,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
 
     result.final_radius = radius;
 
-    if (result.gradient_norm <= options.gradient_tolerance) {
+    const double final_grad_tol = std::max(
+        options.gradient_tolerance,
+        options.relative_gradient_tolerance * std::max(1.0, result.final_cost));
+    if (result.gradient_norm <= final_grad_tol) {
         result.converged = true;
         result.status =
             "Riemannian gradient tolerance reached";

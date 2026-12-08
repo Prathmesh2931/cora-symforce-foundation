@@ -20,6 +20,7 @@ struct SparserSE3RTROptions {
     int max_iterations = 200;
 
     double gradient_tolerance = 1e-8;
+    double relative_gradient_tolerance = 0.0;
 
     double initial_radius = 0.5;
     double maximum_radius = 100.0;

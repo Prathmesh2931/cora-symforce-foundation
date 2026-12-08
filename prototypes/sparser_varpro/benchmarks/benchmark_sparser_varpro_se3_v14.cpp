@@ -181,6 +181,7 @@ int main(int argc, char** argv) {
                     opts.stiefel_rank = D;
                     opts.max_iterations = (n <= 5500) ? 350 : 250;
                     opts.gradient_tolerance = 2e-9 * std::sqrt(static_cast<double>(n));
+                    opts.relative_gradient_tolerance = 1e-9;
                     opts.initial_radius = 1.0;
                     opts.maximum_radius = 100.0;
                     opts.preconditioner_max_condition_number = 1e8;
