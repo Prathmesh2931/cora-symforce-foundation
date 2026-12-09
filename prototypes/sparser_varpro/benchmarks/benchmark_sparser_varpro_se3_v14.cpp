@@ -5,7 +5,9 @@
 #include "cora_symforce/sparser_varpro_se3_rtr.hpp"
 #include "cora_symforce/sparser_varpro_se3_translation.hpp"
 
+#include <Eigen/Geometry>
 #include <algorithm>
+#include <filesystem>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -68,6 +70,80 @@ std::vector<int> parseRanks(const std::string& spec) {
     return ranks;
 }
 
+Eigen::VectorXd recoverFullGlobalTranslations(
+    const SparserSE3GraphAssembly& assembly,
+    const SparserSE3ReducedProblem& problem,
+    const Eigen::VectorXd& Xc_so3) {
+    const Eigen::VectorXd rhs = problem.B.transpose() * Xc_so3;
+    const Eigen::VectorXd q =
+        -solveSparserSE3TranslationMetric(problem.translation, rhs);
+    const int n = problem.translation.num_poses;
+    Eigen::VectorXd Xf = Eigen::VectorXd::Zero(3 * n);
+
+    int max_rc = -1;
+    for (int rc : problem.translation.reduced_col_by_pose) {
+        max_rc = std::max(max_rc, rc);
+    }
+    const int stride = (max_rc >= 0 && max_rc == q.size() - 3) ? 1 : 3;
+
+    for (int p = 0; p < n; ++p) {
+        const int rc =
+            problem.translation.reduced_col_by_pose[static_cast<std::size_t>(p)];
+        if (rc >= 0) {
+            Xf.segment<3>(3 * p) = q.segment<3>(stride * rc);
+        }
+    }
+
+    const double err = (assembly.Af * Xf - problem.translation.C * q).norm();
+    if (err > 1e-8) {
+        throw std::runtime_error(
+            "Global translation reconstruction mismatch: " + std::to_string(err));
+    }
+    return Xf;
+}
+
+void exportTrajectoryAndEdges(
+    const std::string& export_dir,
+    const std::string& ds_name,
+    unsigned int seed,
+    int rank,
+    const Eigen::VectorXd& Xc_so3,
+    const Eigen::VectorXd& Xf,
+    const std::vector<RelativePoseMeasurement3>& measurements) {
+    namespace fs = std::filesystem;
+    fs::create_directories(export_dir);
+
+    const std::string pose_file =
+        export_dir + "/" + ds_name + "_seed" + std::to_string(seed) +
+        "_rank" + std::to_string(rank) + "_poses.csv";
+    std::ofstream pout(pose_file);
+    pout << "pose_id,tx,ty,tz,qw,qx,qy,qz\n";
+    const int n = static_cast<int>(Xf.size() / 3);
+    for (int i = 0; i < n; ++i) {
+        Eigen::Map<const Eigen::Matrix3d> R(Xc_so3.data() + 9 * i);
+        const Eigen::Quaterniond quat(R);
+        pout << i << ","
+             << std::setprecision(10) << Xf[3 * i + 0] << ","
+             << std::setprecision(10) << Xf[3 * i + 1] << ","
+             << std::setprecision(10) << Xf[3 * i + 2] << ","
+             << std::setprecision(10) << quat.w() << ","
+             << std::setprecision(10) << quat.x() << ","
+             << std::setprecision(10) << quat.y() << ","
+             << std::setprecision(10) << quat.z() << "\n";
+    }
+
+    const std::string edge_file = export_dir + "/" + ds_name + "_edges.csv";
+    if (!fs::exists(edge_file)) {
+        std::ofstream eout(edge_file);
+        eout << "i,j,is_loop\n";
+        for (const auto& m : measurements) {
+            const int is_loop =
+                (std::abs(static_cast<long>(m.j) - static_cast<long>(m.i)) > 1) ? 1 : 0;
+            eout << m.i << "," << m.j << "," << is_loop << "\n";
+        }
+    }
+}
+
 double computeFullAmbientSE3Cost(
     const SparserSE3ReducedProblem& problem,
     const Eigen::VectorXd& Xc_so3) {
@@ -84,8 +160,10 @@ double computeFullAmbientSE3Cost(
 int main(int argc, char** argv) {
     try {
         int num_seeds = 1;
+        unsigned int start_seed = 42;
         std::vector<int> ranks = {3, 4, 5};
         std::string csv_path;
+        std::string export_dir;
         std::vector<std::string> datasets;
 
         for (int i = 1; i < argc; ++i) {
@@ -94,8 +172,12 @@ int main(int argc, char** argv) {
                 num_seeds = std::stoi(argv[++i]);
             } else if (arg == "--ranks" && i + 1 < argc) {
                 ranks = parseRanks(argv[++i]);
+            } else if (arg == "--start-seed" && i + 1 < argc) {
+                start_seed = static_cast<unsigned int>(std::stoul(argv[++i]));
             } else if (arg == "--csv" && i + 1 < argc) {
                 csv_path = argv[++i];
+            } else if (arg == "--export-dir" && i + 1 < argc) {
+                export_dir = argv[++i];
             } else {
                 datasets.push_back(arg);
             }
@@ -168,7 +250,7 @@ int main(int argc, char** argv) {
             const std::string ds_name = basenameNoExt(path);
 
             for (int s = 0; s < num_seeds; ++s) {
-                const unsigned int seed = static_cast<unsigned int>(42 + s);
+                const unsigned int seed = static_cast<unsigned int>(start_seed + s);
 
                 for (const int D : ranks) {
                     const Eigen::VectorXd Y0_stiefel =
@@ -209,6 +291,13 @@ int main(int argc, char** argv) {
                         computeFullAmbientSE3Cost(problem, rounded_so3);
                     const double ambient_gap =
                         std::abs(ambient_cost - rounded_cost);
+
+                    if (!export_dir.empty()) {
+                        const Eigen::VectorXd Xf =
+                            recoverFullGlobalTranslations(assembly, problem, rounded_so3);
+                        exportTrajectoryAndEdges(
+                            export_dir, ds_name, seed, D, rounded_so3, Xf, measurements);
+                    }
 
                     BenchmarkRow row;
                     row.dataset = ds_name;
