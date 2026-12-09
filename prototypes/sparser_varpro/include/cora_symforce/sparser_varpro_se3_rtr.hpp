@@ -11,6 +11,8 @@
 
 namespace cora_symforce {
 
+struct SparserSE3RowGroupedCholeskyPreconditioner;
+
 using SparserSE3LinearOperator =
     std::function<Eigen::VectorXd(const Eigen::VectorXd&)>;
 
@@ -65,6 +67,8 @@ struct SparserSE3RTROptions {
      * Output is projected onto the current tangent space.
      */
     SparserSE3LinearOperator preconditioner;
+    const SparserSE3RowGroupedCholeskyPreconditioner* prebuilt_row_grouped_preconditioner = nullptr;
+    bool record_rounded_rotations_history = false;
     int stiefel_rank = 3;
 };
 
@@ -91,7 +95,10 @@ struct SparserSE3RTRResult {
     std::string status;
 
     std::vector<double> cost_history;
+    std::vector<Eigen::VectorXd> rounded_rotations_history;
+    std::vector<double> iteration_elapsed_ms;
     std::vector<double> gradient_norm_history;
+    std::vector<double> post_step_gradient_norm_history;
     std::vector<double> radius_history;
     std::vector<double> actual_reduction_history;
     std::vector<double> predicted_reduction_history;

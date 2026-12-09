@@ -8,12 +8,12 @@ from mpl_toolkits.mplot3d.art3d import Line3DCollection
 
 
 DATASET_META = [
-    ("parking-garage", "Parking Garage", 1661, 6275, "1.2625", "10.79 s", (26, -58), "viridis"),
-    ("sphere2500", "Sphere 2500", 2500, 4949, "1687.01", "0.79 s", (22, 40), "plasma"),
-    ("torus3D", "Torus 3D", 5000, 9048, "24227.05", "0.99 s", (28, -45), "viridis"),
-    ("cubicle", "Cubicle", 5750, 16869, "717.13", "3.62 s", (34, -52), "cividis"),
-    ("rim", "RIM Campus", 10195, 29743, "5460.93", "17.39 s", (38, -62), "viridis"),
-    ("grid3D", "Grid 3D", 8000, 22236, "84319.01", "20.06 s", (24, -38), "plasma"),
+    ("parking-garage", "Parking Garage", 1661, 6275, "1.2625", "10.79 s (1% in 2.31 s)", (26, -58), "viridis"),
+    ("sphere2500", "Sphere 2500", 2500, 4949, "1687.01", "0.72 s (1% in 0.31 s)", (22, 40), "plasma"),
+    ("torus3D", "Torus 3D", 5000, 9048, "24227.05", "0.90 s (1% in 0.38 s)", (28, -45), "viridis"),
+    ("cubicle", "Cubicle", 5750, 16869, "717.13", "2.11 s (1% in 0.91 s)", (34, -52), "cividis"),
+    ("rim", "RIM Campus", 10195, 29743, "5460.93", "12.95 s (1% in 4.15 s)", (38, -62), "viridis"),
+    ("grid3D", "Grid 3D", 8000, 22236, "84319.01", "8.52 s (1% in 2.31 s)", (24, -38), "plasma"),
 ]
 
 

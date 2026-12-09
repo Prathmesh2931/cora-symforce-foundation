@@ -7,12 +7,12 @@ import matplotlib.pyplot as plt
 from plot_v14_trajectories import load_poses, load_edges, plot_trajectory_on_axis
 
 DATASET_META_SEED45 = [
-    ("parking-garage", "Parking Garage", 1661, 6275, "3.0635 (Trapped)", "1.2625 (Global)", "3.95 s", "10.45 s", (26, -58)),
-    ("sphere2500", "Sphere 2500", 2500, 4949, "1687.01 (Global)", "1687.01 (Global)", "0.49 s", "0.77 s", (22, 40)),
-    ("torus3D", "Torus 3D", 5000, 9048, "24227.05 (Global)", "24227.05 (Global)", "0.79 s", "0.91 s", (28, -45)),
-    ("cubicle", "Cubicle", 5750, 16869, "717.13 (Global)", "717.13 (Global)", "1.46 s", "6.20 s", (34, -52)),
-    ("rim", "RIM Campus", 10195, 29743, "5460.90 (Global)", "5460.93 (Global)", "4.04 s", "33.50 s", (38, -62)),
-    ("grid3D", "Grid 3D", 8000, 22236, "84319.01 (Global)", "84319.01 (Global)", "16.53 s", "21.00 s", (24, -38)),
+    ("parking-garage", "Parking Garage", 1661, 6275, "3.0635 (Trapped)", "1.2625 (Global)", "2.77 s", "10.79 s", (26, -58)),
+    ("sphere2500", "Sphere 2500", 2500, 4949, "1687.01 (Global)", "1687.01 (Global)", "0.38 s", "0.72 s", (22, 40)),
+    ("torus3D", "Torus 3D", 5000, 9048, "24227.05 (Global)", "24227.05 (Global)", "0.56 s", "0.77 s", (28, -45)),
+    ("cubicle", "Cubicle", 5750, 16869, "717.13 (Global)", "717.13 (Global)", "4.49 s", "5.84 s", (34, -52)),
+    ("rim", "RIM Campus", 10195, 29743, "5460.90 (Global)", "5460.93 (Global)", "3.25 s", "32.09 s", (38, -62)),
+    ("grid3D", "Grid 3D", 8000, 22236, "84319.01 (Global)", "84319.01 (Global)", "4.64 s", "9.30 s", (24, -38)),
 ]
 
 def render_album(rank: int, out_stem: str, suptitle: str, cmap_default: str):

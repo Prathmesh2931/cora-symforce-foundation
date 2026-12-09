@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <chrono>
 #include <cmath>
+#include "cora_symforce/sparser_varpro_se3_preconditioner.hpp"
+
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -32,15 +35,42 @@ struct BenchmarkRow {
     int rank = 3;
     bool converged = false;
     double lifted_cost = 0.0;
+    double schur_so3_cost = 0.0;
     double rounded_so3_cost = 0.0;
     double ambient_gap = 0.0;
+    double rel_ambient_gap = 0.0;
     double grad_norm = 0.0;
     int outer_iters = 0;
     int ptcg_iters = 0;
-    double setup_ms = 0.0;
+    long long nnz_l_bar = 0;
+    double dataset_setup_ms = 0.0;
     double rtr_ms = 0.0;
+    double lifted_to_1pct_ms = -1.0;
+    double rounded_to_1pct_ms = -1.0;
+    double tol_1e3_ms = -1.0;
+    double tol_1e3_so3 = -1.0;
+    double tol_1e5_ms = -1.0;
+    double tol_1e5_so3 = -1.0;
+    double tol_1e7_ms = -1.0;
+    double tol_1e7_so3 = -1.0;
+    double tol_1e9_ms = -1.0;
+    double tol_1e9_so3 = -1.0;
     double total_ms = 0.0;
+    std::vector<double> cost_history;
+    std::vector<double> rounded_cost_history;
+    std::vector<double> iteration_elapsed_ms;
+    std::vector<double> post_step_gradient_norm_history;
 };
+
+double computeMedian(std::vector<double> values) {
+    if (values.empty()) return 0.0;
+    std::sort(values.begin(), values.end());
+    const std::size_t mid = values.size() / 2;
+    if (values.size() % 2 == 1) {
+        return values[mid];
+    }
+    return 0.5 * (values[mid - 1] + values[mid]);
+}
 
 std::string basenameNoExt(const std::string& path) {
     const std::size_t slash = path.find_last_of("/\\");
@@ -204,7 +234,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("No .g2o datasets found.");
         }
 
-        std::cout << "\n========================================================================================================================================\n";
+        std::cout << "\n==============================================================================================================================================================\n";
         std::cout << std::left
                   << std::setw(16) << "Dataset"
                   << std::right
@@ -219,9 +249,11 @@ int main(int argc, char** argv) {
                   << std::setw(11) << "GradNorm"
                   << std::setw(7) << "OutIt"
                   << std::setw(8) << "PTCG"
+                  << std::setw(11) << "RTR(ms)"
+                  << std::setw(11) << "1%Gap(ms)"
                   << std::setw(11) << "Total(ms)"
                   << "\n";
-        std::cout << "----------------------------------------------------------------------------------------------------------------------------------------\n";
+        std::cout << "--------------------------------------------------------------------------------------------------------------------------------------------------------------\n";
 
         std::vector<BenchmarkRow> all_rows;
         std::map<std::string, double> best_cost_by_dataset;
@@ -238,16 +270,30 @@ int main(int argc, char** argv) {
                 measurements.push_back(edge.measurement);
             }
 
+            const auto setup_start = std::chrono::steady_clock::now();
             const SparserSE3GraphAssembly assembly =
                 assembleSparserSE3Graph(dataset.poses, measurements);
             const SparserSE3TranslationFactorization translation =
                 factorizeSparserSE3Translations(assembly, measurements);
             const SparserSE3ReducedProblem problem =
                 buildSparserSE3ReducedProblem(assembly, translation);
+            const SparserSE3RowGroupedCholeskyPreconditioner row_grouped_preconditioner =
+                buildSparserSE3RowGroupedCholeskyPreconditioner(problem, 1e8);
+            const auto setup_stop = std::chrono::steady_clock::now();
+
+            const double dataset_setup_ms =
+                std::chrono::duration<double, std::milli>(setup_stop - setup_start).count();
+            const long long nnz_l_bar =
+                static_cast<long long>(row_grouped_preconditioner.L_bar.nonZeros());
 
             const int n = problem.translation.num_poses;
             const int m = problem.translation.num_edges;
             const std::string ds_name = basenameNoExt(path);
+
+            std::cout << "[SETUP] " << ds_name
+                      << " | One-time Setup (Assemble+Lt+KKT_LLT): "
+                      << std::fixed << std::setprecision(1) << dataset_setup_ms << " ms"
+                      << " | nnz(L_bar): " << nnz_l_bar << "\n";
 
             for (int s = 0; s < num_seeds; ++s) {
                 const unsigned int seed = static_cast<unsigned int>(start_seed + s);
@@ -270,8 +316,10 @@ int main(int argc, char** argv) {
                     opts.use_row_grouped_operator = true;
                     opts.use_regularized_cholesky_preconditioner = true;
                     opts.use_row_grouped_preconditioner = true;
+                    opts.prebuilt_row_grouped_preconditioner = &row_grouped_preconditioner;
                     opts.use_adaptive_ptcg_forcing = true;
                     opts.forcing_max_tolerance = 0.35;
+                    opts.record_rounded_rotations_history = true;
 
                     const auto t_start = std::chrono::steady_clock::now();
                     const SparserSE3RTRResult res =
@@ -285,12 +333,14 @@ int main(int argc, char** argv) {
                         (D == 3) ? res.rotations
                                  : roundSparserSE3StiefelToSO3(res.rotations, D);
 
-                    const double rounded_cost =
-                        evaluateSparserSE3ReducedSquaredCost(problem, rounded_so3);
+                    const double schur_cost =
+                        evaluateSparserSE3ReducedSquaredCostRankD(problem, rounded_so3, 3);
                     const double ambient_cost =
                         computeFullAmbientSE3Cost(problem, rounded_so3);
                     const double ambient_gap =
-                        std::abs(ambient_cost - rounded_cost);
+                        std::abs(ambient_cost - schur_cost);
+                    const double rel_ambient_gap =
+                        ambient_gap / std::max(1e-12, ambient_cost);
 
                     if (!export_dir.empty()) {
                         const Eigen::VectorXd Xf =
@@ -307,21 +357,43 @@ int main(int argc, char** argv) {
                     row.rank = D;
                     row.converged = res.converged;
                     row.lifted_cost = res.final_cost;
-                    row.rounded_so3_cost = rounded_cost;
+                    row.schur_so3_cost = schur_cost;
+                    row.rounded_so3_cost = ambient_cost;
                     row.ambient_gap = ambient_gap;
+                    row.rel_ambient_gap = rel_ambient_gap;
                     row.grad_norm = res.gradient_norm;
                     row.outer_iters = res.iterations;
                     row.ptcg_iters = res.total_ptcg_iterations;
-                    row.setup_ms = res.preconditioner_setup_ms;
+                    row.nnz_l_bar = nnz_l_bar;
+                    row.dataset_setup_ms = dataset_setup_ms;
                     row.rtr_ms = res.rtr_loop_ms;
                     row.total_ms = wall_ms;
+                    row.cost_history = res.cost_history;
+                    for (const auto& r_so3 : res.rounded_rotations_history) row.rounded_cost_history.push_back(computeFullAmbientSE3Cost(problem, r_so3));
+                    row.iteration_elapsed_ms = res.iteration_elapsed_ms;
+                    row.post_step_gradient_norm_history = res.post_step_gradient_norm_history;
+
+                    const std::size_t hlen = std::min({
+                        row.post_step_gradient_norm_history.size(),
+                        row.iteration_elapsed_ms.size(),
+                        row.rounded_cost_history.size()
+                    });
+                    for (std::size_t k = 0; k < hlen; ++k) {
+                        const double g = row.post_step_gradient_norm_history[k];
+                        const double t_ms = row.iteration_elapsed_ms[k];
+                        const double c_so3 = row.rounded_cost_history[k];
+                        if (row.tol_1e3_ms < 0.0 && g <= 1e-3) { row.tol_1e3_ms = t_ms; row.tol_1e3_so3 = c_so3; }
+                        if (row.tol_1e5_ms < 0.0 && g <= 1e-5) { row.tol_1e5_ms = t_ms; row.tol_1e5_so3 = c_so3; }
+                        if (row.tol_1e7_ms < 0.0 && g <= 1e-7) { row.tol_1e7_ms = t_ms; row.tol_1e7_so3 = c_so3; }
+                        if (row.tol_1e9_ms < 0.0 && g <= 1e-9) { row.tol_1e9_ms = t_ms; row.tol_1e9_so3 = c_so3; }
+                    }
                     all_rows.push_back(row);
 
                     auto it = best_cost_by_dataset.find(ds_name);
                     if (it == best_cost_by_dataset.end()) {
-                        best_cost_by_dataset[ds_name] = rounded_cost;
+                        best_cost_by_dataset[ds_name] = ambient_cost;
                     } else {
-                        it->second = std::min(it->second, rounded_cost);
+                        it->second = std::min(it->second, ambient_cost);
                     }
 
                     std::cout << std::left
@@ -334,31 +406,53 @@ int main(int argc, char** argv) {
                               << std::setw(6) << (row.converged ? "Y" : "N")
                               << std::setw(14) << std::fixed << std::setprecision(5) << row.lifted_cost
                               << std::setw(14) << std::fixed << std::setprecision(5) << row.rounded_so3_cost
-                              << std::setw(12) << std::scientific << std::setprecision(2) << row.ambient_gap
+                              << std::setw(12) << std::scientific << std::setprecision(2) << row.rel_ambient_gap
                               << std::setw(11) << std::scientific << std::setprecision(2) << row.grad_norm
                               << std::setw(7) << row.outer_iters
                               << std::setw(8) << row.ptcg_iters
+                              << std::setw(11) << std::fixed << std::setprecision(1) << row.rtr_ms
                               << std::setw(11) << std::fixed << std::setprecision(1) << row.total_ms
                               << "\n";
                 }
             }
         }
 
-        std::cout << "\n============================================================================================================\n";
-        std::cout << "AGGREGATED SUMMARY BY DATASET & STIEFEL RANK\n";
-        std::cout << "============================================================================================================\n";
+        for (auto& r : all_rows) {
+            const double target_1pct = 1.01 * best_cost_by_dataset[r.dataset];
+            const std::size_t llen = std::min(r.cost_history.size(), r.iteration_elapsed_ms.size());
+            for (std::size_t k = 0; k < llen; ++k) {
+                if (r.cost_history[k] <= target_1pct) {
+                    r.lifted_to_1pct_ms = r.iteration_elapsed_ms[k];
+                    break;
+                }
+            }
+            const std::size_t rlen = std::min(r.rounded_cost_history.size(), r.iteration_elapsed_ms.size());
+            for (std::size_t k = 0; k < rlen; ++k) {
+                if (r.rounded_cost_history[k] <= target_1pct) {
+                    r.rounded_to_1pct_ms = r.iteration_elapsed_ms[k];
+                    break;
+                }
+            }
+        }
+
+        std::cout << "\n======================================================================================================================================================\n";
+        std::cout << "AGGREGATED MEDIAN SUMMARY BY DATASET & STIEFEL RANK (GLOBAL-BEST ANCHORED)\n";
+        std::cout << "======================================================================================================================================================\n";
         std::cout << std::left
                   << std::setw(16) << "Dataset"
                   << std::right
                   << std::setw(5) << "Rank"
                   << std::setw(9) << "GlobOpt"
-                  << std::setw(14) << "BestSO3Cost"
-                  << std::setw(14) << "MeanSO3Cost"
-                  << std::setw(10) << "MeanOutIt"
-                  << std::setw(10) << "MeanPTCG"
-                  << std::setw(12) << "MeanTotalms"
+                  << std::setw(14) << "MedSO3Cost"
+                  << std::setw(12) << "MaxRelGap"
+                  << std::setw(11) << "Setup(ms)"
+                  << std::setw(9) << "MedOutIt"
+                  << std::setw(9) << "MedPTCG"
+                  << std::setw(11) << "MedRTRms"
+                  << std::setw(12) << "MedLift1%"
+                  << std::setw(12) << "MedRnd1%"
                   << "\n";
-        std::cout << "------------------------------------------------------------------------------------------------------------\n";
+        std::cout << "------------------------------------------------------------------------------------------------------------------------------------------------------\n";
 
         for (const auto& path : datasets) {
             const std::string ds_name = basenameNoExt(path);
@@ -366,20 +460,21 @@ int main(int argc, char** argv) {
             for (const int D : ranks) {
                 int count = 0;
                 int glob_hits = 0;
-                double best_so3 = std::numeric_limits<double>::infinity();
-                double sum_so3 = 0.0;
-                double sum_out = 0.0;
-                double sum_ptcg = 0.0;
-                double sum_ms = 0.0;
+                double setup_ms = 0.0;
+                double max_rel_gap = 0.0;
+                std::vector<double> so3_vals, out_vals, ptcg_vals, rtr_vals, lift1_vals, rnd1_vals;
 
                 for (const auto& r : all_rows) {
                     if (r.dataset == ds_name && r.rank == D) {
                         ++count;
-                        best_so3 = std::min(best_so3, r.rounded_so3_cost);
-                        sum_so3 += r.rounded_so3_cost;
-                        sum_out += r.outer_iters;
-                        sum_ptcg += r.ptcg_iters;
-                        sum_ms += r.total_ms;
+                        setup_ms = r.dataset_setup_ms;
+                        max_rel_gap = std::max(max_rel_gap, r.rel_ambient_gap);
+                        so3_vals.push_back(r.rounded_so3_cost);
+                        out_vals.push_back(static_cast<double>(r.outer_iters));
+                        ptcg_vals.push_back(static_cast<double>(r.ptcg_iters));
+                        rtr_vals.push_back(r.rtr_ms);
+                        if (r.lifted_to_1pct_ms >= 0.0) lift1_vals.push_back(r.lifted_to_1pct_ms);
+                        if (r.rounded_to_1pct_ms >= 0.0) rnd1_vals.push_back(r.rounded_to_1pct_ms);
                         if (r.rounded_so3_cost <= best_ref * (1.0 + 1e-4) + 1e-6) {
                             ++glob_hits;
                         }
@@ -392,13 +487,66 @@ int main(int argc, char** argv) {
                           << std::right
                           << std::setw(5) << D
                           << std::setw(6) << glob_hits << "/" << count
-                          << std::setw(14) << std::fixed << std::setprecision(5) << best_so3
-                          << std::setw(14) << std::fixed << std::setprecision(5) << (sum_so3 / count)
-                          << std::setw(10) << std::fixed << std::setprecision(1) << (sum_out / count)
-                          << std::setw(10) << std::fixed << std::setprecision(1) << (sum_ptcg / count)
-                          << std::setw(12) << std::fixed << std::setprecision(1) << (sum_ms / count)
-                          << "\n";
+                          << std::setw(14) << std::fixed << std::setprecision(5) << computeMedian(so3_vals)
+                          << std::setw(12) << std::scientific << std::setprecision(2) << max_rel_gap
+                          << std::setw(11) << std::fixed << std::setprecision(1) << setup_ms
+                          << std::setw(9) << std::fixed << std::setprecision(1) << computeMedian(out_vals)
+                          << std::setw(9) << std::fixed << std::setprecision(1) << computeMedian(ptcg_vals)
+                          << std::setw(11) << std::fixed << std::setprecision(1) << computeMedian(rtr_vals);
+                if (static_cast<int>(lift1_vals.size()) == count) {
+                    std::cout << std::setw(12) << std::fixed << std::setprecision(1) << computeMedian(lift1_vals);
+                } else {
+                    std::cout << std::setw(12) << "N/A";
+                }
+                if (static_cast<int>(rnd1_vals.size()) == count) {
+                    std::cout << std::setw(12) << std::fixed << std::setprecision(1) << computeMedian(rnd1_vals);
+                } else {
+                    std::cout << std::setw(12) << "N/A";
+                }
+                std::cout << "\n";
             }
+        }
+
+        std::cout << "\n==================================================================================================================================\n";
+        std::cout << "GRADIENT TOLERANCE SWEEP AT D=5 (MEDIAN ELAPSED RTR ms & MEDIAN ROUNDED SO(3) COST)\n";
+        std::cout << "==================================================================================================================================\n";
+        std::cout << std::left
+                  << std::setw(16) << "Dataset"
+                  << std::right
+                  << std::setw(11) << "1e-3(ms)"
+                  << std::setw(14) << "1e-3(SO3)"
+                  << std::setw(11) << "1e-5(ms)"
+                  << std::setw(14) << "1e-5(SO3)"
+                  << std::setw(11) << "1e-7(ms)"
+                  << std::setw(14) << "1e-7(SO3)"
+                  << std::setw(11) << "Final(ms)"
+                  << std::setw(14) << "Final(SO3)"
+                  << "\n";
+        std::cout << "----------------------------------------------------------------------------------------------------------------------------------\n";
+
+        for (const auto& path : datasets) {
+            const std::string ds_name = basenameNoExt(path);
+            std::vector<double> t3, c3, t5, c5, t7, c7, tf, cf;
+            for (const auto& r : all_rows) {
+                if (r.dataset == ds_name && r.rank == 5) {
+                    if (r.tol_1e3_ms >= 0.0) { t3.push_back(r.tol_1e3_ms); c3.push_back(r.tol_1e3_so3); }
+                    if (r.tol_1e5_ms >= 0.0) { t5.push_back(r.tol_1e5_ms); c5.push_back(r.tol_1e5_so3); }
+                    if (r.tol_1e7_ms >= 0.0) { t7.push_back(r.tol_1e7_ms); c7.push_back(r.tol_1e7_so3); }
+                    tf.push_back(r.rtr_ms);
+                    cf.push_back(r.rounded_so3_cost);
+                }
+            }
+            if (tf.empty()) continue;
+            std::cout << std::left << std::setw(16) << ds_name << std::right
+                      << std::setw(11) << std::fixed << std::setprecision(1) << (t3.empty() ? -1.0 : computeMedian(t3))
+                      << std::setw(14) << std::fixed << std::setprecision(5) << (c3.empty() ? -1.0 : computeMedian(c3))
+                      << std::setw(11) << std::fixed << std::setprecision(1) << (t5.empty() ? -1.0 : computeMedian(t5))
+                      << std::setw(14) << std::fixed << std::setprecision(5) << (c5.empty() ? -1.0 : computeMedian(c5))
+                      << std::setw(11) << std::fixed << std::setprecision(1) << (t7.empty() ? -1.0 : computeMedian(t7))
+                      << std::setw(14) << std::fixed << std::setprecision(5) << (c7.empty() ? -1.0 : computeMedian(c7))
+                      << std::setw(11) << std::fixed << std::setprecision(1) << computeMedian(tf)
+                      << std::setw(14) << std::fixed << std::setprecision(5) << computeMedian(cf)
+                      << "\n";
         }
 
         if (!csv_path.empty()) {
@@ -406,7 +554,7 @@ int main(int argc, char** argv) {
             if (!out.is_open()) {
                 throw std::runtime_error("Failed to open CSV output: " + csv_path);
             }
-            out << "dataset,num_poses,num_edges,seed,rank,converged,lifted_cost,rounded_so3_cost,ambient_gap,grad_norm,outer_iters,ptcg_iters,setup_ms,rtr_ms,total_ms\n";
+            out << "dataset,num_poses,num_edges,seed,rank,converged,lifted_cost,schur_so3_cost,rounded_so3_cost,ambient_gap,rel_ambient_gap,grad_norm,outer_iters,ptcg_iters,nnz_l_bar,dataset_setup_ms,rtr_ms,lifted_to_1pct_ms,rounded_to_1pct_ms,tol_1e3_ms,tol_1e3_so3,tol_1e5_ms,tol_1e5_so3,tol_1e7_ms,tol_1e7_so3,tol_1e9_ms,tol_1e9_so3,total_ms\n";
             for (const auto& r : all_rows) {
                 out << r.dataset << ","
                     << r.num_poses << ","
@@ -415,13 +563,26 @@ int main(int argc, char** argv) {
                     << r.rank << ","
                     << (r.converged ? 1 : 0) << ","
                     << std::setprecision(12) << r.lifted_cost << ","
+                    << std::setprecision(12) << r.schur_so3_cost << ","
                     << std::setprecision(12) << r.rounded_so3_cost << ","
                     << std::setprecision(12) << r.ambient_gap << ","
+                    << std::setprecision(12) << r.rel_ambient_gap << ","
                     << std::setprecision(12) << r.grad_norm << ","
                     << r.outer_iters << ","
                     << r.ptcg_iters << ","
-                    << std::setprecision(6) << r.setup_ms << ","
+                    << r.nnz_l_bar << ","
+                    << std::setprecision(6) << r.dataset_setup_ms << ","
                     << std::setprecision(6) << r.rtr_ms << ","
+                    << std::setprecision(6) << r.lifted_to_1pct_ms << ","
+                    << std::setprecision(6) << r.rounded_to_1pct_ms << ","
+                    << std::setprecision(6) << r.tol_1e3_ms << ","
+                    << std::setprecision(12) << r.tol_1e3_so3 << ","
+                    << std::setprecision(6) << r.tol_1e5_ms << ","
+                    << std::setprecision(12) << r.tol_1e5_so3 << ","
+                    << std::setprecision(6) << r.tol_1e7_ms << ","
+                    << std::setprecision(12) << r.tol_1e7_so3 << ","
+                    << std::setprecision(6) << r.tol_1e9_ms << ","
+                    << std::setprecision(12) << r.tol_1e9_so3 << ","
                     << std::setprecision(6) << r.total_ms << "\n";
             }
             std::cout << "\n[OK] Wrote CSV results to: " << csv_path << "\n";

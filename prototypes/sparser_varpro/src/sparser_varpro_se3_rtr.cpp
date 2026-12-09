@@ -148,41 +148,28 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
             "SE3 Stiefel RTR: requires use_row_grouped_operator = true.");
     }
 
-    if (options.use_regularized_cholesky_preconditioner &&
-        options.preconditioner) {
-        throw std::invalid_argument(
-            "SE3 Stiefel RTR: choose either built-in Cholesky or custom callback.");
-    }
-
-    if (options.use_regularized_cholesky_preconditioner &&
-        !options.use_row_grouped_preconditioner) {
-        throw std::invalid_argument(
-            "SE3 Stiefel RTR: requires use_row_grouped_preconditioner = true.");
-    }
-
+    const bool has_builtin = options.use_regularized_cholesky_preconditioner || (options.prebuilt_row_grouped_preconditioner != nullptr);
+    if (has_builtin && options.preconditioner) throw std::invalid_argument("SE3 Stiefel RTR: choose either built-in Cholesky or custom callback.");
+    if (has_builtin && !options.use_row_grouped_preconditioner) throw std::invalid_argument("SE3 Stiefel RTR: requires use_row_grouped_preconditioner = true.");
     SparserSE3RTRResult result;
     result.rotations = initial_rotations;
-
-    SparserSE3RowGroupedCholeskyPreconditioner row_grouped_preconditioner;
+    SparserSE3RowGroupedCholeskyPreconditioner owned_precond;
+    const SparserSE3RowGroupedCholeskyPreconditioner* active_precond = nullptr;
     SparserSE3RowGroupedPreconditionerWorkspace row_grouped_workspace;
-
-    if (options.use_regularized_cholesky_preconditioner) {
-        const auto precond_start = std::chrono::steady_clock::now();
-        row_grouped_preconditioner =
-            buildSparserSE3RowGroupedCholeskyPreconditioner(
-                problem,
-                options.preconditioner_max_condition_number);
-        row_grouped_workspace.resizeRankD(
-            row_grouped_preconditioner.full_row_dimension, D);
-        const auto precond_stop = std::chrono::steady_clock::now();
-
-        result.preconditioner_setup_ms =
-            std::chrono::duration<double, std::milli>(
-                precond_stop - precond_start).count();
-        result.preconditioner_regularization =
-            row_grouped_preconditioner.regularization;
-        result.preconditioner_condition_number_upper_bound =
-            row_grouped_preconditioner.condition_number_upper_bound;
+    if (options.prebuilt_row_grouped_preconditioner != nullptr) {
+        active_precond = options.prebuilt_row_grouped_preconditioner;
+        row_grouped_workspace.resizeRankD(active_precond->full_row_dimension, D);
+        result.preconditioner_setup_ms = 0.0;
+        result.preconditioner_regularization = active_precond->regularization;
+        result.preconditioner_condition_number_upper_bound = active_precond->condition_number_upper_bound;
+    } else if (options.use_regularized_cholesky_preconditioner) {
+        const auto t0 = std::chrono::steady_clock::now();
+        owned_precond = buildSparserSE3RowGroupedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number);
+        active_precond = &owned_precond;
+        row_grouped_workspace.resizeRankD(active_precond->full_row_dimension, D);
+        result.preconditioner_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        result.preconditioner_regularization = active_precond->regularization;
+        result.preconditioner_condition_number_upper_bound = active_precond->condition_number_upper_bound;
     }
 
     double cost = evaluateSparserSE3ReducedSquaredCostRankD(
@@ -202,6 +189,9 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
     result.final_cost = cost;
     result.final_radius = radius;
     result.cost_history.push_back(cost);
+    result.iteration_elapsed_ms.push_back(0.0);
+    result.post_step_gradient_norm_history.push_back(gradient.norm());
+    if (options.record_rounded_rotations_history) result.rounded_rotations_history.push_back(roundSparserSE3StiefelToSO3(result.rotations, D));
 
     const auto rtr_loop_start = std::chrono::steady_clock::now();
 
@@ -253,9 +243,9 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
             };
 
         SparserSE3LinearOperator tangent_preconditioner;
-        if (options.use_regularized_cholesky_preconditioner) {
+        if (active_precond != nullptr) {
             tangent_preconditioner =
-                [&row_grouped_preconditioner,
+                [active_precond,
                  &row_grouped_workspace,
                  &current_rotations,
                  &options,
@@ -264,7 +254,7 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
                     const auto t0 = std::chrono::steady_clock::now();
 
                     const Eigen::VectorXd ambient =
-                        row_grouped_preconditioner.applyRankD(
+                        active_precond->applyRankD(
                             input, row_grouped_workspace, D);
 
                     const auto t1 = std::chrono::steady_clock::now();
@@ -403,6 +393,9 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
         result.final_cost = cost;
         result.final_radius = radius;
         result.cost_history.push_back(cost);
+        result.iteration_elapsed_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rtr_loop_start).count());
+        result.post_step_gradient_norm_history.push_back(gradient.norm());
+        if (options.record_rounded_rotations_history) result.rounded_rotations_history.push_back(roundSparserSE3StiefelToSO3(current_rotations, D));
 
         if (radius <= options.minimum_radius) {
             result.status = "Minimum trust-region radius reached";
@@ -461,107 +454,56 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             "SE3 RTR: invalid initial rotation vector.");
     }
 
-    // A custom preconditioner and the built-in Cholesky
-    // preconditioner are mutually exclusive.
-    if (options.use_regularized_cholesky_preconditioner &&
-        options.preconditioner) {
-        throw std::invalid_argument(
-            "SE3 RTR: choose either the built-in Cholesky "
-            "preconditioner or a custom callback.");
-    }
-
+    const bool has_builtin = options.use_regularized_cholesky_preconditioner || (options.prebuilt_row_grouped_preconditioner != nullptr);
+    if (has_builtin && options.preconditioner) throw std::invalid_argument("SE3 RTR: choose either built-in Cholesky preconditioner or a custom callback.");
+    if (options.prebuilt_row_grouped_preconditioner != nullptr && !options.use_row_grouped_preconditioner) throw std::invalid_argument("SE3 RTR: prebuilt_row_grouped_preconditioner requires use_row_grouped_preconditioner = true.");
     SparserSE3RTRResult result;
     result.rotations = initial_rotations;
-
-    // Factor once and reuse throughout the RTR iterations.
     SparserSE3RegularizedCholeskyPreconditioner regularized_preconditioner;
     SparserSE3PreconditionerWorkspace preconditioner_workspace;
-
-    SparserSE3RowGroupedCholeskyPreconditioner row_grouped_preconditioner;
+    SparserSE3RowGroupedCholeskyPreconditioner owned_precond;
+    const SparserSE3RowGroupedCholeskyPreconditioner* active_precond = nullptr;
     SparserSE3RowGroupedPreconditionerWorkspace row_grouped_workspace;
-
-    if (options.use_regularized_cholesky_preconditioner) {
-        const auto precond_start = std::chrono::steady_clock::now();
-
+    if (options.prebuilt_row_grouped_preconditioner != nullptr) {
+        active_precond = options.prebuilt_row_grouped_preconditioner;
+        row_grouped_workspace.resize(active_precond->full_row_dimension);
+        result.preconditioner_setup_ms = 0.0;
+        result.preconditioner_regularization = active_precond->regularization;
+        result.preconditioner_condition_number_upper_bound = active_precond->condition_number_upper_bound;
+    } else if (options.use_regularized_cholesky_preconditioner) {
+        const auto t0 = std::chrono::steady_clock::now();
         if (options.use_row_grouped_preconditioner) {
-            row_grouped_preconditioner =
-                buildSparserSE3RowGroupedCholeskyPreconditioner(
-                    problem,
-                    options.preconditioner_max_condition_number);
-
-            row_grouped_workspace.resize(
-                row_grouped_preconditioner.full_row_dimension);
-
-            const auto precond_stop = std::chrono::steady_clock::now();
-
-            result.preconditioner_setup_ms =
-                std::chrono::duration<double, std::milli>(
-                    precond_stop - precond_start)
-                    .count();
-
-            result.preconditioner_regularization =
-                row_grouped_preconditioner.regularization;
-
-            result.preconditioner_condition_number_upper_bound =
-                row_grouped_preconditioner.condition_number_upper_bound;
+            owned_precond = buildSparserSE3RowGroupedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number);
+            active_precond = &owned_precond;
+            row_grouped_workspace.resize(active_precond->full_row_dimension);
+            result.preconditioner_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            result.preconditioner_regularization = active_precond->regularization;
+            result.preconditioner_condition_number_upper_bound = active_precond->condition_number_upper_bound;
         } else {
-            regularized_preconditioner =
-                buildSparserSE3RegularizedCholeskyPreconditioner(
-                    problem,
-                    options.preconditioner_max_condition_number);
-
-            preconditioner_workspace.resize(
-                regularized_preconditioner.full_dimension);
-
-            const auto precond_stop = std::chrono::steady_clock::now();
-
-            result.preconditioner_setup_ms =
-                std::chrono::duration<double, std::milli>(
-                    precond_stop - precond_start)
-                    .count();
-
-            result.preconditioner_regularization =
-                regularized_preconditioner.regularization;
-
-            result.preconditioner_condition_number_upper_bound =
-                regularized_preconditioner.condition_number_upper_bound;
+            regularized_preconditioner = buildSparserSE3RegularizedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number);
+            preconditioner_workspace.resize(regularized_preconditioner.full_dimension);
+            result.preconditioner_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            result.preconditioner_regularization = regularized_preconditioner.regularization;
+            result.preconditioner_condition_number_upper_bound = regularized_preconditioner.condition_number_upper_bound;
         }
     }
-
-    // Validate and evaluate the original reduced objective.
-    double cost =
-        evaluateSparserSE3ReducedSquaredCost(
-            problem, result.rotations);
-
-    Eigen::VectorXd residual =
-        evaluateReducedResidual(problem, result.rotations);
-
-    if (std::abs(residual.squaredNorm() - cost) >
-        1e-9 * std::max(1.0, cost)) {
-
-        throw std::runtime_error(
-            "SE3 RTR: reduced residual disagrees with reduced objective.");
+    double cost = options.use_row_grouped_operator ? evaluateSparserSE3ReducedSquaredCostRankD(problem, result.rotations, 3) : evaluateSparserSE3ReducedSquaredCost(problem, result.rotations);
+    Eigen::VectorXd residual;
+    if (!options.use_row_grouped_operator) {
+        residual = evaluateReducedResidual(problem, result.rotations);
+        if (std::abs(residual.squaredNorm() - cost) > 1e-9 * std::max(1.0, cost)) throw std::runtime_error("SE3 RTR: reduced residual disagrees with reduced objective.");
     }
-
-    // Cache the ambient Euclidean gradient at the current iterate.
-    // It remains constant throughout the inner pTCG solve.
-    Eigen::VectorXd euclidean_gradient =
-        evaluateSparserSE3ReducedGradient(
-            problem, result.rotations);
-
-    Eigen::VectorXd gradient =
-        projectSparserSE3AmbientToTangent(
-            result.rotations, euclidean_gradient);
-
-    applyRotationGauge(
-        gradient, options.fixed_rotation_poses);
-
+    Eigen::VectorXd euclidean_gradient = options.use_row_grouped_operator ? evaluateSparserSE3ReducedGradientRankD(problem, result.rotations, 3) : evaluateSparserSE3ReducedGradient(problem, result.rotations);
+    Eigen::VectorXd gradient = projectSparserSE3AmbientToTangent(result.rotations, euclidean_gradient);
+    applyRotationGauge(gradient, options.fixed_rotation_poses);
     double radius = options.initial_radius;
-
     result.initial_cost = cost;
     result.final_cost = cost;
     result.final_radius = radius;
     result.cost_history.push_back(cost);
+    result.iteration_elapsed_ms.push_back(0.0);
+    result.post_step_gradient_norm_history.push_back(gradient.norm());
+    if (options.record_rounded_rotations_history) result.rounded_rotations_history.push_back(result.rotations);
 
     const auto rtr_loop_start = std::chrono::steady_clock::now();
 
@@ -632,11 +574,11 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
         // Optional preconditioner. The identity is used when absent.
         SparserSE3LinearOperator tangent_preconditioner;
 
-        if (options.use_regularized_cholesky_preconditioner) {
+        if (has_builtin) {
             tangent_preconditioner =
                 [&regularized_preconditioner,
                  &preconditioner_workspace,
-                 &row_grouped_preconditioner,
+                 active_precond,
                  &row_grouped_workspace,
                  &current_rotations,
                  &options](const Eigen::VectorXd& input) {
@@ -645,8 +587,8 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
                     const auto t0 = std::chrono::steady_clock::now();
 
                     const Eigen::VectorXd ambient =
-                        options.use_row_grouped_preconditioner
-                            ? row_grouped_preconditioner.apply(
+                        (active_precond != nullptr)
+                            ? active_precond->apply(
                                   input, row_grouped_workspace)
                             : regularized_preconditioner.apply(
                                   input, preconditioner_workspace);
@@ -754,24 +696,19 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             retractSparserSE3Rotations(
                 current_rotations, step);
 
-        // The variable-projection residual is linear in Xc.
-        // Evaluate its difference for a stable actual reduction.
-        const Eigen::VectorXd delta_rotations =
-            candidate_rotations - current_rotations;
-
-        const Eigen::VectorXd delta_residual =
-            evaluateReducedResidual(
-                problem, delta_rotations);
-
-        const Eigen::VectorXd candidate_residual =
-            residual + delta_residual;
-
-        const double candidate_cost =
-            candidate_residual.squaredNorm();
-
-        const double actual_reduction =
-            -2.0 * residual.dot(delta_residual)
-            - delta_residual.squaredNorm();
+        const Eigen::VectorXd delta_rotations = candidate_rotations - current_rotations;
+        Eigen::VectorXd candidate_residual;
+        double candidate_cost = 0.0, actual_reduction = 0.0;
+        if (options.use_row_grouped_operator) {
+            const Eigen::VectorXd qs_sum = applySparserSE3ReducedNormalOperatorRowGroupedRankD(problem, candidate_rotations + current_rotations, 3);
+            actual_reduction = -delta_rotations.dot(qs_sum);
+            candidate_cost = std::max(0.0, cost - actual_reduction);
+        } else {
+            const Eigen::VectorXd delta_residual = evaluateReducedResidual(problem, delta_rotations);
+            candidate_residual = residual + delta_residual;
+            candidate_cost = candidate_residual.squaredNorm();
+            actual_reduction = -2.0 * residual.dot(delta_residual) - delta_residual.squaredNorm();
+        }
 
         const double predicted_reduction =
             subproblem.predicted_reduction;
@@ -815,14 +752,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             std::isfinite(candidate_cost)) {
 
             result.rotations = candidate_rotations;
-            residual = candidate_residual;
+            if (!options.use_row_grouped_operator) residual = candidate_residual;
             cost = candidate_cost;
-
             ++result.accepted_steps;
-
-            euclidean_gradient =
-                evaluateSparserSE3ReducedGradient(
-                    problem, result.rotations);
+            euclidean_gradient = options.use_row_grouped_operator ? evaluateSparserSE3ReducedGradientRankD(problem, result.rotations, 3) : evaluateSparserSE3ReducedGradient(problem, result.rotations);
 
             gradient =
                 projectSparserSE3AmbientToTangent(
@@ -839,6 +772,9 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
         result.final_cost = cost;
         result.final_radius = radius;
         result.cost_history.push_back(cost);
+        result.iteration_elapsed_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rtr_loop_start).count());
+        result.post_step_gradient_norm_history.push_back(gradient.norm());
+        if (options.record_rounded_rotations_history) result.rounded_rotations_history.push_back(result.rotations);
 
         if (radius <= options.minimum_radius) {
             result.status =
