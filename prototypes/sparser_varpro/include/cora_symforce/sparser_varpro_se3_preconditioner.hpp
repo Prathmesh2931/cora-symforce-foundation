@@ -5,6 +5,7 @@
 #include <Eigen/Core>
 #include <Eigen/SparseCore>
 
+#include <memory>
 #include <stdexcept>
 
 namespace cora_symforce {
@@ -79,8 +80,12 @@ buildSparserSE3RegularizedCholeskyPreconditioner(
     const SparserSE3ReducedProblem& problem,
     double max_condition_number = 1e6);
 
+struct CholmodFactorHolder;
+struct CholmodSolveWorkspace;
+
 struct SparserSE3RowGroupedPreconditionerWorkspace {
     using RowMatrix3 = Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>;
+    std::shared_ptr<CholmodSolveWorkspace> cholmod_workspace;
 
     RowMatrix3 padded_rhs_bar;
     RowMatrix3 work_bar;
@@ -138,6 +143,14 @@ struct SparserSE3RowGroupedCholeskyPreconditioner {
     SparseMatrix Lt_bar;
     Permutation permutation_bar;
 
+    bool uses_cholmod = false;
+    long long cholmod_nnz = 0;
+    std::shared_ptr<CholmodFactorHolder> cholmod_factor;
+
+    long long factorNonZeros() const {
+        return uses_cholmod ? cholmod_nnz : static_cast<long long>(L_bar.nonZeros());
+    }
+
     int num_poses = 0;
     int constrained_row_dimension = 0;  // 3 * N
     int full_row_dimension = 0;         // 4 * N
@@ -161,6 +174,7 @@ struct SparserSE3RowGroupedCholeskyPreconditioner {
 SparserSE3RowGroupedCholeskyPreconditioner
 buildSparserSE3RowGroupedCholeskyPreconditioner(
     const SparserSE3ReducedProblem& problem,
-    double max_condition_number = 1e6);
+    double max_condition_number = 1e6,
+    bool use_cholmod = false);
 
 }  // namespace cora_symforce

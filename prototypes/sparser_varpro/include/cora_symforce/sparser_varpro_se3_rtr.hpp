@@ -44,6 +44,7 @@ struct SparserSE3RTROptions {
     // V1.2 row-grouped spatial Kronecker acceleration flags.
     bool use_row_grouped_operator = false;
     bool use_row_grouped_preconditioner = false;
+    bool use_cholmod_preconditioner = false;
 
     // V1.3 adaptive Steihaug-Toint inexact-Newton forcing sequence.
     bool use_adaptive_ptcg_forcing = false;

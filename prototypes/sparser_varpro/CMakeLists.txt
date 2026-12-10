@@ -33,11 +33,20 @@ target_include_directories(
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+find_path(SUITESPARSE_INCLUDE_DIR cholmod.h PATH_SUFFIXES suitesparse)
+find_library(CHOLMOD_LIBRARY cholmod)
+
 target_link_libraries(
     sparser_varpro_se3_coefficients
     PUBLIC
         Eigen3::Eigen
 )
+
+if(SUITESPARSE_INCLUDE_DIR AND CHOLMOD_LIBRARY)
+    target_include_directories(sparser_varpro_se3_coefficients PUBLIC ${SUITESPARSE_INCLUDE_DIR})
+    target_link_libraries(sparser_varpro_se3_coefficients PUBLIC ${CHOLMOD_LIBRARY})
+    target_compile_definitions(sparser_varpro_se3_coefficients PUBLIC CORA_HAS_CHOLMOD=1)
+endif()
 
 target_compile_options(
     sparser_varpro_se3_coefficients

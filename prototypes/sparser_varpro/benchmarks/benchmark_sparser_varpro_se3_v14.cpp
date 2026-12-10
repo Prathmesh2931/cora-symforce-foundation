@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include "cora_symforce/sparser_varpro_se3_preconditioner.hpp"
 
 #include <algorithm>
@@ -277,14 +278,15 @@ int main(int argc, char** argv) {
                 factorizeSparserSE3Translations(assembly, measurements);
             const SparserSE3ReducedProblem problem =
                 buildSparserSE3ReducedProblem(assembly, translation);
+            const char* cholmod_env = std::getenv("CORA_USE_CHOLMOD");
+            const bool use_cholmod = (cholmod_env != nullptr && std::string(cholmod_env) == "1");
             const SparserSE3RowGroupedCholeskyPreconditioner row_grouped_preconditioner =
-                buildSparserSE3RowGroupedCholeskyPreconditioner(problem, 1e8);
+                buildSparserSE3RowGroupedCholeskyPreconditioner(problem, 1e8, use_cholmod);
             const auto setup_stop = std::chrono::steady_clock::now();
 
             const double dataset_setup_ms =
                 std::chrono::duration<double, std::milli>(setup_stop - setup_start).count();
-            const long long nnz_l_bar =
-                static_cast<long long>(row_grouped_preconditioner.L_bar.nonZeros());
+            const long long nnz_l_bar = row_grouped_preconditioner.factorNonZeros();
 
             const int n = problem.translation.num_poses;
             const int m = problem.translation.num_edges;
@@ -316,6 +318,7 @@ int main(int argc, char** argv) {
                     opts.use_row_grouped_operator = true;
                     opts.use_regularized_cholesky_preconditioner = true;
                     opts.use_row_grouped_preconditioner = true;
+                    opts.use_cholmod_preconditioner = use_cholmod;
                     opts.prebuilt_row_grouped_preconditioner = &row_grouped_preconditioner;
                     opts.use_adaptive_ptcg_forcing = true;
                     opts.forcing_max_tolerance = 0.35;

@@ -542,6 +542,9 @@ Eigen::VectorXd retractSparserSE3StiefelPolar(
             eig.eigenvectors() * inv_sqrt.asDiagonal() * eig.eigenvectors().transpose();
         const StiefelBlock Y_raw = G_inv_sqrt * W;
         Y_next.noalias() = 1.5 * Y_raw - 0.5 * (Y_raw * Y_raw.transpose()) * Y_raw;
+        if ((Y_next * Y_next.transpose() - Matrix3d::Identity()).squaredNorm() > 1e-22) {
+            Y_next = 1.5 * Y_next - 0.5 * (Y_next * Y_next.transpose()) * Y_next;
+        }
     }
     return out;
 }

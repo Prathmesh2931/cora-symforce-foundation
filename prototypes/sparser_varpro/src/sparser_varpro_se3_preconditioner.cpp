@@ -2,13 +2,103 @@
 
 #include <Eigen/SparseCholesky>
 
+#ifdef CORA_HAS_CHOLMOD
+#include <cholmod.h>
+#endif
+
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace cora_symforce {
+
+#ifdef CORA_HAS_CHOLMOD
+struct CholmodFactorHolder {
+    cholmod_common cm{};
+    cholmod_factor* factor = nullptr;
+    bool initialized = false;
+
+    CholmodFactorHolder() {
+        cholmod_start(&cm);
+        cm.nmethods = 1;
+        cm.method[0].ordering = CHOLMOD_AMD;
+        cm.supernodal = CHOLMOD_AUTO;
+        initialized = true;
+    }
+
+    ~CholmodFactorHolder() {
+        if (initialized) {
+            if (factor != nullptr) {
+                cholmod_free_factor(&factor, &cm);
+            }
+            cholmod_finish(&cm);
+        }
+    }
+
+    CholmodFactorHolder(const CholmodFactorHolder&) = delete;
+    CholmodFactorHolder& operator=(const CholmodFactorHolder&) = delete;
+};
+
+struct CholmodSolveWorkspace {
+    struct RankSlot {
+        int rows = 0;
+        int cols = 0;
+        cholmod_dense* B = nullptr;
+        cholmod_dense* X = nullptr;
+        cholmod_dense* Ywork = nullptr;
+        cholmod_dense* Ework = nullptr;
+    };
+
+    cholmod_common cm{};
+    RankSlot slots[3]{};  // D = 3, 4, 5
+    bool initialized = false;
+
+    CholmodSolveWorkspace() {
+        cholmod_start(&cm);
+        initialized = true;
+    }
+
+    ~CholmodSolveWorkspace() {
+        if (initialized) {
+            for (int i = 0; i < 3; ++i) {
+                if (slots[i].B != nullptr) cholmod_free_dense(&slots[i].B, &cm);
+                if (slots[i].X != nullptr) cholmod_free_dense(&slots[i].X, &cm);
+                if (slots[i].Ywork != nullptr) cholmod_free_dense(&slots[i].Ywork, &cm);
+                if (slots[i].Ework != nullptr) cholmod_free_dense(&slots[i].Ework, &cm);
+            }
+            cholmod_finish(&cm);
+        }
+    }
+
+    RankSlot& acquire(int nfull, int D) {
+        RankSlot& s = slots[D - 3];
+        if (s.B == nullptr || s.rows != nfull || s.cols != D) {
+            if (s.B != nullptr) cholmod_free_dense(&s.B, &cm);
+            if (s.X != nullptr) cholmod_free_dense(&s.X, &cm);
+            if (s.Ywork != nullptr) cholmod_free_dense(&s.Ywork, &cm);
+            if (s.Ework != nullptr) cholmod_free_dense(&s.Ework, &cm);
+            s.rows = nfull;
+            s.cols = D;
+            s.B = cholmod_allocate_dense(
+                static_cast<std::size_t>(nfull),
+                static_cast<std::size_t>(D),
+                static_cast<std::size_t>(nfull),
+                CHOLMOD_REAL,
+                &cm);
+        }
+        return s;
+    }
+
+    CholmodSolveWorkspace(const CholmodSolveWorkspace&) = delete;
+    CholmodSolveWorkspace& operator=(const CholmodSolveWorkspace&) = delete;
+};
+#else
+struct CholmodFactorHolder {};
+struct CholmodSolveWorkspace {};
+#endif
 
 Eigen::VectorXd
 SparserSE3RegularizedCholeskyPreconditioner::apply(
@@ -368,6 +458,10 @@ SparserSE3RowGroupedCholeskyPreconditioner::apply(
             "SE3 row-grouped preconditioner: non-finite RHS.");
     }
 
+    if (uses_cholmod) {
+        return applyRankD(rhs, workspace, 3);
+    }
+
     if (num_poses <= 0 ||
         constrained_row_dimension != 3 * num_poses ||
         full_row_dimension != 4 * num_poses ||
@@ -413,7 +507,8 @@ SparserSE3RowGroupedCholeskyPreconditioner::apply(
 SparserSE3RowGroupedCholeskyPreconditioner
 buildSparserSE3RowGroupedCholeskyPreconditioner(
     const SparserSE3ReducedProblem& problem,
-    double max_condition_number) {
+    double max_condition_number,
+    bool use_cholmod) {
 
     using SparseMatrix =
         SparserSE3RowGroupedCholeskyPreconditioner::SparseMatrix;
@@ -514,21 +609,63 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
     }
     M_bar.makeCompressed();
 
-    Eigen::SimplicialLLT<
-        SparseMatrix,
-        Eigen::Lower,
-        Eigen::AMDOrdering<StorageIndex>> solver;
-    solver.compute(M_bar);
-
-    if (solver.info() != Eigen::Success) {
-        throw std::runtime_error(
-            "SE3 row-grouped preconditioner: sparse Cholesky factorization failed.");
-    }
-
     SparserSE3RowGroupedCholeskyPreconditioner result;
-    result.L_bar = solver.matrixL();
-    result.Lt_bar = result.L_bar.transpose();
-    result.permutation_bar = solver.permutationP();
+    if (use_cholmod) {
+#ifdef CORA_HAS_CHOLMOD
+        Eigen::SparseMatrix<double, Eigen::ColMajor, int> M_upper =
+            M_bar.triangularView<Eigen::Upper>();
+        M_upper.makeCompressed();
+
+        auto holder = std::make_shared<CholmodFactorHolder>();
+        cholmod_sparse A;
+        std::memset(&A, 0, sizeof(A));
+        A.nrow = static_cast<std::size_t>(nfull_bar);
+        A.ncol = static_cast<std::size_t>(nfull_bar);
+        A.nzmax = static_cast<std::size_t>(M_upper.nonZeros());
+        A.p = const_cast<int*>(M_upper.outerIndexPtr());
+        A.i = const_cast<int*>(M_upper.innerIndexPtr());
+        A.x = const_cast<double*>(M_upper.valuePtr());
+        A.stype = 1;
+        A.itype = CHOLMOD_INT;
+        A.xtype = CHOLMOD_REAL;
+        A.dtype = CHOLMOD_DOUBLE;
+        A.sorted = 1;
+        A.packed = 1;
+
+        holder->factor = cholmod_analyze(&A, &holder->cm);
+        if (holder->factor == nullptr || holder->cm.status != CHOLMOD_OK) {
+            throw std::runtime_error(
+                "SE3 row-grouped preconditioner: CHOLMOD symbolic analysis failed.");
+        }
+        cholmod_factorize(&A, holder->factor, &holder->cm);
+        if (holder->cm.status != CHOLMOD_OK) {
+            throw std::runtime_error(
+                "SE3 row-grouped preconditioner: CHOLMOD numeric factorization failed.");
+        }
+
+        result.uses_cholmod = true;
+        result.cholmod_nnz = static_cast<long long>(holder->cm.lnz);
+        result.cholmod_factor = std::move(holder);
+#else
+        throw std::runtime_error(
+            "SE3 row-grouped preconditioner: binary built without CHOLMOD support.");
+#endif
+    } else {
+        Eigen::SimplicialLLT<
+            SparseMatrix,
+            Eigen::Lower,
+            Eigen::AMDOrdering<StorageIndex>> solver;
+        solver.compute(M_bar);
+
+        if (solver.info() != Eigen::Success) {
+            throw std::runtime_error(
+                "SE3 row-grouped preconditioner: sparse Cholesky factorization failed.");
+        }
+
+        result.L_bar = solver.matrixL();
+        result.Lt_bar = result.L_bar.transpose();
+        result.permutation_bar = solver.permutationP();
+    }
 
     result.num_poses = n;
     result.constrained_row_dimension = nc_bar;
@@ -664,10 +801,88 @@ Eigen::VectorXd applyRowGroupedRankDImpl(
 
 }  // namespace
 
+namespace {
+
+template <int D>
+Eigen::VectorXd applyRowGroupedCholmodRankDImpl(
+    const SparserSE3RowGroupedCholeskyPreconditioner& precond,
+    const Eigen::VectorXd& rhs,
+    SparserSE3RowGroupedPreconditionerWorkspace& workspace) {
+#ifdef CORA_HAS_CHOLMOD
+    const int nc = precond.constrained_row_dimension;
+    const int nfull = precond.full_row_dimension;
+    const int nposes = precond.num_poses;
+
+    if (rhs.size() != D * nc || !rhs.allFinite()) {
+        throw std::invalid_argument(
+            "SE3 row-grouped CHOLMOD preconditioner RankD: invalid RHS.");
+    }
+    if (nposes <= 0 || nc != 3 * nposes || nfull != 4 * nposes ||
+        !precond.cholmod_factor || precond.cholmod_factor->factor == nullptr) {
+        throw std::logic_error(
+            "SE3 row-grouped CHOLMOD preconditioner RankD: uninitialized factor.");
+    }
+
+    if (!workspace.cholmod_workspace) {
+        workspace.cholmod_workspace = std::make_shared<CholmodSolveWorkspace>();
+    }
+    auto& ws = *workspace.cholmod_workspace;
+    auto& slot = ws.acquire(nfull, D);
+
+    Eigen::Map<Eigen::MatrixXd> B_map(
+        static_cast<double*>(slot.B->x), nfull, D);
+    B_map.topRows(nc) =
+        Eigen::Map<const PrecondRowMatrix<D>>(rhs.data(), nc, D);
+    B_map.bottomRows(nposes).setZero();
+
+    cholmod_solve2(
+        CHOLMOD_A,
+        precond.cholmod_factor->factor,
+        slot.B,
+        nullptr,
+        &slot.X,
+        nullptr,
+        &slot.Ywork,
+        &slot.Ework,
+        &ws.cm);
+
+    if (ws.cm.status != CHOLMOD_OK || slot.X == nullptr) {
+        throw std::runtime_error(
+            "SE3 row-grouped CHOLMOD preconditioner RankD: solve failed.");
+    }
+
+    Eigen::Map<const Eigen::MatrixXd> X_map(
+        static_cast<const double*>(slot.X->x), nfull, D);
+    if (!X_map.allFinite()) {
+        throw std::runtime_error(
+            "SE3 row-grouped CHOLMOD preconditioner RankD: non-finite solution.");
+    }
+
+    Eigen::VectorXd out(D * nc);
+    Eigen::Map<PrecondRowMatrix<D>>(out.data(), nc, D) = X_map.topRows(nc);
+    return out;
+#else
+    (void)precond;
+    (void)rhs;
+    (void)workspace;
+    throw std::runtime_error(
+        "SE3 row-grouped CHOLMOD preconditioner RankD: CHOLMOD unavailable.");
+#endif
+}
+
+}  // namespace
+
 Eigen::VectorXd SparserSE3RowGroupedCholeskyPreconditioner::applyRankD(
     const Eigen::VectorXd& rhs,
     SparserSE3RowGroupedPreconditionerWorkspace& workspace,
     int stiefel_rank) const {
+    if (uses_cholmod) {
+        if (stiefel_rank == 3) return applyRowGroupedCholmodRankDImpl<3>(*this, rhs, workspace);
+        if (stiefel_rank == 4) return applyRowGroupedCholmodRankDImpl<4>(*this, rhs, workspace);
+        if (stiefel_rank == 5) return applyRowGroupedCholmodRankDImpl<5>(*this, rhs, workspace);
+        throw std::invalid_argument(
+            "SE3 row-grouped CHOLMOD preconditioner RankD: stiefel_rank must be 3, 4, or 5.");
+    }
     if (stiefel_rank == 3) {
         return apply(rhs, workspace);
     } else if (stiefel_rank == 4) {

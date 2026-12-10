@@ -164,7 +164,7 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
         result.preconditioner_condition_number_upper_bound = active_precond->condition_number_upper_bound;
     } else if (options.use_regularized_cholesky_preconditioner) {
         const auto t0 = std::chrono::steady_clock::now();
-        owned_precond = buildSparserSE3RowGroupedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number);
+        owned_precond = buildSparserSE3RowGroupedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number, options.use_cholmod_preconditioner);
         active_precond = &owned_precond;
         row_grouped_workspace.resizeRankD(active_precond->full_row_dimension, D);
         result.preconditioner_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -473,7 +473,7 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
     } else if (options.use_regularized_cholesky_preconditioner) {
         const auto t0 = std::chrono::steady_clock::now();
         if (options.use_row_grouped_preconditioner) {
-            owned_precond = buildSparserSE3RowGroupedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number);
+            owned_precond = buildSparserSE3RowGroupedCholeskyPreconditioner(problem, options.preconditioner_max_condition_number, options.use_cholmod_preconditioner);
             active_precond = &owned_precond;
             row_grouped_workspace.resize(active_precond->full_row_dimension);
             result.preconditioner_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
